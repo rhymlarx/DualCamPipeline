@@ -12,6 +12,9 @@ struct CameraConfig {
     k_u32 csi_index = 0;
     k_vicap_dev dev_id = VICAP_DEV_ID_0;
 
+    // D3 defaults to ONLINE; the D4 dual-camera caller selects OFFLINE.
+    k_vicap_work_mode work_mode = VICAP_WORK_ONLINE_MODE;
+
     // 传感器探测模式：沿用 D2 的 1080p@30。
     k_u32 sensor_width = 1920;
     k_u32 sensor_height = 1080;

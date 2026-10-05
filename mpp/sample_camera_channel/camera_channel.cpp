@@ -60,9 +60,11 @@ int CameraChannel::init(const CameraConfig& config)
         return log_error("init_state", APP_BAD_STATE);
     }
 
-    // 本版本只面向 D3 的单路 GC2093、1080p 输入。
+    // 保留 GC2093 的 1080p 输入约束；每个实例配置一个采集设备。
     if (config.name == nullptr ||
         config.csi_index > 2 ||
+        (config.work_mode != VICAP_WORK_ONLINE_MODE &&
+         config.work_mode != VICAP_WORK_OFFLINE_MODE) ||
         static_cast<unsigned int>(config.dev_id) > 2 ||
         config.sensor_width != 1920 ||
         config.sensor_height != 1080 ||
@@ -126,9 +128,9 @@ int CameraChannel::init(const CameraConfig& config)
     dev.acq_win.width = sensor_info_.width;
     dev.acq_win.height = sensor_info_.height;
 
-    // D3 单摄沿用原示例的 ONLINE 模式。
-    // D4 双摄时需要单独核对多摄工作模式。
-    dev.mode = VICAP_WORK_ONLINE_MODE;
+    // Work mode is selected by the caller; input is a physical sensor.
+    dev.mode = config_.work_mode;
+    dev.input_type = VICAP_INPUT_TYPE_SENSOR;
     dev.buffer_num = config_.buffer_num;
     dev.buffer_size = VB_ALIGN_UP(
         config_.sensor_width * config_.sensor_height * 2, 4096);
