@@ -1,4 +1,4 @@
-// D6: independent capture workers pass metadata to a bounded mock pipeline.
+// D7: transfer VICAP leases through the bounded mock pipeline.
 #include "camera_channel.hpp"
 #include "frame_meta.hpp"
 #include "bounded_queue.hpp"
@@ -55,7 +55,7 @@ unsigned long long number(std::uint64_t n)
 void handle_signal(int) { stop_requested.store(1, std::memory_order_relaxed); }
 int error(const char* op, int ret)
 {
-    std::printf("D6_ERROR op=%s ret=0x%08x\n", op, static_cast<unsigned>(ret));
+    std::printf("D7_ERROR op=%s ret=0x%08x\n", op, static_cast<unsigned>(ret));
     return ret;
 }
 bool monotonic_us(std::uint64_t& value)
@@ -87,7 +87,7 @@ bool measure_clock_cost()
         previous = current;
     }
     // Includes loop overhead and scheduling; not a pure clock syscall benchmark.
-    std::printf("D6_CLOCK reads=%u reported_resolution_ns=%llu "
+    std::printf("D7_CLOCK reads=%u reported_resolution_ns=%llu "
                 "clock_loop_avg_us=%.3f max_gap_us=%llu\n", reads,
                 number(static_cast<std::uint64_t>(resolution.tv_sec) * 1000000000ULL +
                        static_cast<std::uint64_t>(resolution.tv_nsec)),
@@ -161,7 +161,7 @@ int init_vb()
     ret = kd_mpi_vb_set_supplement_config(&supplement);
     if (ret) return error("vb_set_supplement", ret);
     ret = kd_mpi_vb_init();
-    std::printf("D6_VB_INIT ret=0x%08x\n", static_cast<unsigned>(ret));
+    std::printf("D7_VB_INIT ret=0x%08x\n", static_cast<unsigned>(ret));
     return ret;
 }
 
@@ -188,7 +188,7 @@ int set_manual_sensor(const CameraConfig& c, const Options& o)
     if (!ret) ret = kd_mpi_sensor_again_set(attr.sensor_fd, gain);
     if (!ret) ret = kd_mpi_sensor_intg_time_get(attr.sensor_fd, &exposure);
     if (!ret) ret = kd_mpi_sensor_again_get(attr.sensor_fd, &gain);
-    std::printf("D6_MANUAL cam=%s requested_exp_us=%d requested_again=%d "
+    std::printf("D7_MANUAL cam=%s requested_exp_us=%d requested_again=%d "
                 "readback_exp_us=%.1f readback_again=%.3f ret=0x%08x\n",
                 c.name, o.exp_us, o.gain, exposure.intg_time[0] * 1000000.0,
                 static_cast<double>(gain.gain[0]), static_cast<unsigned>(ret));
@@ -240,42 +240,45 @@ int save_frame(const k_video_frame_info& frame, const CameraConfig& c,
         std::snprintf(path, sizeof(path), "%s.pgm", base);
         std::remove(path);
     }
-    std::printf("D6_SAVE cam=%s seq=%llu base=%s raw_bytes=%llu ret=0x%08x\n",
+    std::printf("D7_SAVE cam=%s seq=%llu base=%s raw_bytes=%llu ret=0x%08x\n",
                 c.name, number(seq), base,
                 number(static_cast<std::uint64_t>(v.width) * v.height * 3 / 2),
                 static_cast<unsigned>(ret));
     return ret;
 }
 
-// A failed get does not transfer ownership. A successful get always reaches release,
-// even if the frame layout is wrong. The descriptor is safe to print after release;
-// its pixel addresses must never be dereferenced after release.
+struct CapturedFrame {
+    FrameRef ref;
+    FrameMeta meta;
+};
+
+// Successful acquisition arms the lease before any validation or image saving.
 int capture_one(CameraChannel& camera, const CameraConfig& config,
                 const Options& o, int round, int& consecutive_failures, bool& saved,
-                CaptureTrace& trace, FrameMeta& queued_meta)
+                CaptureTrace& trace, CapturedFrame& captured)
 {
-    k_video_frame_info frame{};
     std::uint64_t t_before = 0, t_after = 0;
     if (!monotonic_us(t_before)) {
         ++trace.clock_errors;
-        std::printf("D6_ERROR round=%d cam=%s op=clock_before seq=none last_seq=%llu\n",
+        std::printf("D7_ERROR round=%d cam=%s op=clock_before seq=none last_seq=%llu\n",
                     round, config.name, number(camera.stats().acquired));
         return -1; // No successful get, so no newly held frame.
     }
-    int ret = camera.get_frame(frame, 1000);
+    int ret = camera.get_frame(captured.ref, 1000);
     const bool after_clock_ok = monotonic_us(t_after); // Before checks, logs or saving.
     if (!after_clock_ok) {
         ++trace.clock_errors;
-        std::printf("D6_ERROR round=%d cam=%s op=clock_after seq_valid=%d seq=%llu ret_get=0x%08x\n",
+        std::printf("D7_ERROR round=%d cam=%s op=clock_after seq_valid=%d seq=%llu ret_get=0x%08x\n",
                     round, config.name, ret == 0 ? 1 : 0, number(camera.stats().acquired),
                     static_cast<unsigned>(ret));
     }
     if (ret) {
+        const auto stats = camera.stats();
+        if (stats.release_failed) return ret;
         ++consecutive_failures;
-        const auto& stats = camera.stats();
         const auto failures = stats.get_failed;
         if (failures <= 5 || failures % 30 == 0 || consecutive_failures >= 5) {
-            std::printf("D6_GET_FAIL round=%d cam=%s seq=none last_seq=%llu attempt=%llu "
+            std::printf("D7_GET_FAIL round=%d cam=%s seq=none last_seq=%llu attempt=%llu "
                         "consecutive=%d total=%llu ret=0x%08x\n", round, config.name,
                         number(stats.acquired), number(stats.get_attempts),
                         consecutive_failures, number(failures), static_cast<unsigned>(ret));
@@ -285,12 +288,14 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
         return 0;     // The cumulative error still fails the round's final result.
     }
     consecutive_failures = 0;
+    const auto& frame = captured.ref.frame();
     const auto& v = frame.v_frame;
     FrameMeta meta{};
     meta.camera_id = config.dev_id == VICAP_DEV_ID_0 ? CameraId::Left : CameraId::Right;
     meta.round = static_cast<std::uint32_t>(round);
     meta.csi_index = config.csi_index;
     meta.dev_id = static_cast<std::uint32_t>(config.dev_id);
+    meta.chn_id = VICAP_CHN_ID_0;
     meta.seq = camera.stats().acquired; // Each CameraChannel has its own counter.
     meta.arrival_us = t_after;
     meta.width = v.width;
@@ -305,7 +310,7 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
         if (t_after < t_before || (trace.has_last && t_after < trace.last.arrival_us)) {
             ++trace.timestamp_backwards;
             meta_ret = -1;
-            std::printf("D6_ERROR round=%d cam=%s op=timestamp_backwards seq=%llu "
+            std::printf("D7_ERROR round=%d cam=%s op=timestamp_backwards seq=%llu "
                         "before_us=%llu arrival_us=%llu previous_us=%llu\n",
                         round, config.name, number(meta.seq), number(t_before),
                         number(t_after), number(trace.last.arrival_us));
@@ -318,7 +323,7 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
         if (meta.seq != (trace.has_last ? trace.last.seq + 1 : 1)) {
             ++trace.seq_errors;
             meta_ret = -1;
-            std::printf("D6_ERROR round=%d cam=%s op=sequence seq=%llu previous_seq=%llu\n",
+            std::printf("D7_ERROR round=%d cam=%s op=sequence seq=%llu previous_seq=%llu\n",
                         round, config.name, number(meta.seq), number(trace.last.seq));
         }
         trace.last = meta;
@@ -332,20 +337,14 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
         save_ret = save_frame(frame, config, o, round, meta.seq);
         saved = save_ret == 0;
     }
-    ret = camera.release_frame(); // Always attempt release, including metadata/clock failure.
-    if (ret) {
-        std::printf("D6_ERROR round=%d cam=%s op=release seq=%llu ret=0x%08x\n",
-                    round, config.name, number(meta.seq), static_cast<unsigned>(ret));
-        return ret;
-    }
     if (meta_ret) return meta_ret;
     if (save_ret) {
-        std::printf("D6_ERROR round=%d cam=%s op=save seq=%llu ret=0x%08x\n",
+        std::printf("D7_ERROR round=%d cam=%s op=save seq=%llu ret=0x%08x\n",
                     round, config.name, number(meta.seq), static_cast<unsigned>(save_ret));
         return save_ret;
     }
     if (meta.seq == 1 || o.frame_log || !layout_ok) {
-        std::printf("D6_FRAME round=%u cam=%s csi=%u dev=%u chn=%u seq=%llu "
+        std::printf("D7_FRAME round=%u cam=%s csi=%u dev=%u chn=%u seq=%llu "
                     "arrival_us=%llu get_call_us=%llu width=%u height=%u fmt=%d "
                     "stride0=%u stride1=%u stride2=%u pool=%u\n",
                     meta.round, config.name, meta.csi_index, meta.dev_id, meta.chn_id,
@@ -354,22 +353,25 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
                     meta.stride[0], meta.stride[1], meta.stride[2], meta.pool_id);
     }
     if (!layout_ok) {
-        std::printf("D6_ERROR round=%d cam=%s op=frame_layout seq=%llu expected=%ux%u\n",
+        std::printf("D7_ERROR round=%d cam=%s op=frame_layout seq=%llu expected=%ux%u\n",
                     round, config.name, number(meta.seq), config.output_width, config.output_height);
         return -1;
     }
-    queued_meta = meta; // Only valid metadata, after successful SDK release.
+    captured.meta = meta;
     return 0;
 }
 
 using namespace std::chrono_literals;
 constexpr std::size_t input_capacity = 4;
 constexpr std::size_t output_capacity = 2;
+// Per side: input + output + one lease each in capture, coordinator and consumer.
+// Leave three additional output buffers for VICAP/ISP.
+constexpr auto output_buffer_count = input_capacity + output_capacity + 3 + 3;
 constexpr std::size_t task_stack_bytes = 64 * 1024;
 
 struct MockPair {
-    FrameMeta left;
-    FrameMeta right;
+    CapturedFrame left;
+    CapturedFrame right;
 };
 
 struct RoundTasks {
@@ -378,11 +380,10 @@ struct RoundTasks {
     const Options& options;
     int round;
     std::uint64_t start_us;
-    BoundedQueue<FrameMeta, input_capacity> input[2]{};
+    BoundedQueue<CapturedFrame, input_capacity> input[2]{};
     BoundedQueue<MockPair, output_capacity> output{};
     CaptureTrace traces[2]{};
     bool saved[2]{};
-    std::atomic<std::uint64_t> acquired[2]{};
     std::atomic<int> result{0};
     std::uint64_t unmatched[2]{};
     std::uint64_t consumed = 0;
@@ -413,18 +414,17 @@ void* capture_task(void* arg)
     auto& input = t.input[i];
     int consecutive_failures = 0;
     while (!input.stats().closed) {
-        FrameMeta meta{};
+        CapturedFrame frame{};
         const int ret = capture_one(t.cameras[i], t.configs[i], t.options, t.round,
-                                    consecutive_failures, t.saved[i], t.traces[i], meta);
-        t.acquired[i].store(t.cameras[i].stats().acquired, std::memory_order_relaxed);
+                                    consecutive_failures, t.saved[i], t.traces[i], frame);
         if (ret) {
             t.stop(ret);
             break;
         }
-        // Timeout drops the newest metadata. The VICAP frame was already released.
-        if (meta.seq && input.push(meta, 10ms) == QueueResult::Closed) break;
+        // On timeout or closure the local lease returns the dropped frame.
+        if (frame.ref && input.push(std::move(frame), 10ms) == QueueResult::Closed) break;
     }
-    std::printf("D6_TASK_EXIT round=%d task=%sCaptureTask\n",
+    std::printf("D7_TASK_EXIT round=%d task=%sCaptureTask\n",
                 t.round, i == 0 ? "Left" : "Right");
     return nullptr;
 }
@@ -432,22 +432,26 @@ void* capture_task(void* arg)
 void* coordinator_task(void* arg)
 {
     auto& t = *static_cast<RoundTasks*>(arg);
-    MockPair pair{};
-    // One FIFO item per side is enough for this mock pipeline.
-    while (t.input[0].pop(pair.left) == QueueResult::Ok) {
+    // D6 FIFO pairing remains in use here. D8 adds timestamp matching.
+    for (;;) {
+        MockPair pair{};
+        if (t.input[0].pop(pair.left) != QueueResult::Ok) break;
         if (t.input[1].pop(pair.right) == QueueResult::Closed) {
-            ++t.unmatched[0]; // This left item was already removed.
-            break;
+            ++t.unmatched[0];
+            break; // pair.left returns before draining any remaining input.
         }
-        t.output.push(pair);
+        t.output.push(std::move(pair));
     }
-    // Both inputs are closing. Account for any tail with no opposite-side item.
-    FrameMeta tail{};
-    for (int i = 0; i < 2; ++i)
-        while (t.input[i].pop(tail) == QueueResult::Ok) ++t.unmatched[i];
+    for (int i = 0; i < 2; ++i) {
+        for (;;) {
+            CapturedFrame tail{};
+            if (t.input[i].pop(tail) != QueueResult::Ok) break;
+            ++t.unmatched[i];
+        }
+    }
 
     t.output.close();
-    std::printf("D6_TASK_EXIT round=%d task=CoordinatorTask unmatched_l=%llu unmatched_r=%llu\n",
+    std::printf("D7_TASK_EXIT round=%d task=CoordinatorTask unmatched_l=%llu unmatched_r=%llu\n",
                 t.round, number(t.unmatched[0]), number(t.unmatched[1]));
     return nullptr;
 }
@@ -455,14 +459,15 @@ void* coordinator_task(void* arg)
 void* mock_consumer_task(void* arg)
 {
     auto& t = *static_cast<RoundTasks*>(arg);
-    MockPair pair{};
-    while (t.output.pop(pair) == QueueResult::Ok) {
+    for (;;) {
+        MockPair pair{};
+        if (t.output.pop(pair) != QueueResult::Ok) break;
         ++t.consumed;
         if (t.consumed == 1)
-            std::printf("D6_FIRST_PAIR round=%d left_seq=%llu right_seq=%llu\n",
-                        t.round, number(pair.left.seq), number(pair.right.seq));
+            std::printf("D7_FIRST_PAIR round=%d left_seq=%llu right_seq=%llu\n",
+                        t.round, number(pair.left.meta.seq), number(pair.right.meta.seq));
     }
-    std::printf("D6_TASK_EXIT round=%d task=MockConsumerTask consumed=%llu\n",
+    std::printf("D7_TASK_EXIT round=%d task=MockConsumerTask consumed=%llu\n",
                 t.round, number(t.consumed));
     return nullptr;
 }
@@ -491,20 +496,24 @@ void* monitor_task(void* arg)
         const auto dt = now - window_start;
         if (dt >= 1000000ULL) {
             double fps[2]{};
+            const CameraStats frames_stats[]{t.cameras[0].stats(), t.cameras[1].stats()};
             for (int i = 0; i < 2; ++i) {
-                const auto frames = t.acquired[i].load(std::memory_order_relaxed);
+                const auto frames = frames_stats[i].acquired;
                 fps[i] = (frames - previous_frames[i]) * 1000000.0 / dt;
                 previous_frames[i] = frames;
             }
             const auto left = t.input[0].stats();
             const auto right = t.input[1].stats();
             const auto output = t.output.stats();
-            std::printf("D6_MONITOR round=%d fps_l=%.2f fps_r=%.2f depth_l=%zu/%zu depth_r=%zu/%zu "
-                        "depth_out=%zu/%zu peak_l=%zu peak_r=%zu peak_out=%zu drops_l=%llu drops_r=%llu\n",
+            std::printf("D7_MONITOR round=%d fps_l=%.2f fps_r=%.2f depth_l=%zu/%zu depth_r=%zu/%zu "
+                        "depth_out=%zu/%zu peak_l=%zu peak_r=%zu peak_out=%zu drops_l=%llu drops_r=%llu "
+                        "active_l=%llu active_r=%llu peak_held_l=%llu peak_held_r=%llu\n",
                         t.round, fps[0], fps[1], left.depth, input_capacity,
                         right.depth, input_capacity, output.depth, output_capacity,
                         left.peak, right.peak, output.peak,
-                        number(left.push_timeouts), number(right.push_timeouts));
+                        number(left.push_timeouts), number(right.push_timeouts),
+                        number(frames_stats[0].outstanding()), number(frames_stats[1].outstanding()),
+                        number(frames_stats[0].peak_held), number(frames_stats[1].peak_held));
             window_start = now;
         }
         if (now - t.start_us >= duration_us) {
@@ -513,7 +522,7 @@ void* monitor_task(void* arg)
             break;
         }
     } while (!t.input[0].wait_closed_for(100ms));
-    std::printf("D6_TASK_EXIT round=%d task=MonitorTask\n", t.round);
+    std::printf("D7_TASK_EXIT round=%d task=MonitorTask\n", t.round);
     return nullptr;
 }
 
@@ -546,10 +555,10 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
             auto& task = tasks[started];
             ret = pthread_create(&task.thread, &attrs, task.entry, task.arg);
             if (ret) {
-                std::printf("D6_TASK_START_ERROR round=%d task=%s ret=%d\n", round, task.name, ret);
+                std::printf("D7_TASK_START_ERROR round=%d task=%s ret=%d\n", round, task.name, ret);
                 break;
             }
-            std::printf("D6_TASK_START round=%d task=%s priority=inherit stack_bytes=%zu\n",
+            std::printf("D7_TASK_START round=%d task=%s priority=inherit stack_bytes=%zu\n",
                         round, task.name, task_stack_bytes);
         }
         pthread_attr_destroy(&attrs);
@@ -568,7 +577,7 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
             error("pthread_join", join_ret);
             std::abort();
         }
-        std::printf("D6_TASK_JOIN round=%d task=%s\n", round, tasks[i].name);
+        std::printf("D7_TASK_JOIN round=%d task=%s\n", round, tasks[i].name);
     }
 
     std::uint64_t end = 0;
@@ -588,27 +597,28 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
         const double fps = elapsed > 0 ? s.acquired / elapsed : -1.0;
         drained = drained && input.closed && input.depth == 0 &&
             input.pushed == input.popped && input.popped == output.pushed + t.unmatched[i];
-        std::printf("D6_SUMMARY round=%d cam=%s elapsed_s=%.3f avg_fps=%.2f fps_ge_28=%d "
+        std::printf("D7_SUMMARY round=%d cam=%s elapsed_s=%.3f avg_fps=%.2f fps_ge_28=%d "
                     "attempts=%llu acquired=%llu released=%llu get_failed=%llu release_failed=%llu "
                     "outstanding=%llu last_seq=%llu last_arrival_us=%llu get_samples=%llu "
                     "get_call_avg_us=%.2f get_call_max_us=%llu clock_ok=%d clock_errors=%llu "
                     "timestamp_backwards=%llu seq_errors=%llu queued=%llu drops_full=%llu "
-                    "peak=%zu unmatched=%llu\n", round, configs[i].name, elapsed, fps, fps >= 28.0,
+                    "peak=%zu unmatched=%llu peak_held=%llu duplicate_releases=%llu leaks=%llu\n", round, configs[i].name, elapsed, fps, fps >= 28.0,
                     number(s.get_attempts), number(s.acquired), number(s.released), number(s.get_failed),
                     number(s.release_failed), number(s.outstanding()), number(trace.last.seq),
                     number(trace.last.arrival_us), number(trace.samples), trace.get_call_avg_us(),
                     number(trace.get_call_max_us), clock_ok, number(trace.clock_errors),
                     number(trace.timestamp_backwards), number(trace.seq_errors), number(input.pushed),
-                    number(input.push_timeouts), input.peak, number(t.unmatched[i]));
+                    number(input.push_timeouts), input.peak, number(t.unmatched[i]),
+                    number(s.peak_held), number(s.duplicate_releases), number(s.outstanding()));
         if (o.save_seq)
-            std::printf("D6_SAVE_SUMMARY cam=%s requested_seq=%d saved=%d\n",
+            std::printf("D7_SAVE_SUMMARY cam=%s requested_seq=%d saved=%d\n",
                         configs[i].name, o.save_seq, t.saved[i]);
-        if (!result && (s.get_failed || s.release_failed || s.outstanding() ||
+        if (!result && (s.get_failed || s.release_failed || s.outstanding() || s.duplicate_releases ||
                         trace.seq_errors || trace.samples != s.acquired || trace.last.seq != s.acquired ||
                         (duration_complete && (!s.acquired || (o.save_seq && !t.saved[i]))))) result = -1;
     }
     if (!result && (!clock_ok || !drained || (duration_complete && !t.consumed))) result = -1;
-    std::printf("D6_QUEUE_END round=%d drained=%d pairs=%llu consumed=%llu peak_out=%zu\n",
+    std::printf("D7_QUEUE_END round=%d drained=%d pairs=%llu consumed=%llu peak_out=%zu\n",
                 round, drained, number(output.pushed), number(t.consumed), output.peak);
     return result;
 }
@@ -617,21 +627,18 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
 // the healthy camera's cleanup just because the other camera failed.
 bool cleanup(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2], int round)
 {
-    int released[2]{}, stopped[2]{}, deinitialized[2]{};
-    for (int i = 1; i >= 0; --i) released[i] = cameras[i].release_frame();
-    for (int i = 1; i >= 0; --i)
-        stopped[i] = released[i] == 0 ? cameras[i].stop() : -1;
+    int stopped[2]{}, deinitialized[2]{};
+    for (int i = 1; i >= 0; --i) stopped[i] = cameras[i].stop();
     for (int i = 1; i >= 0; --i)
         deinitialized[i] = stopped[i] == 0 ? cameras[i].deinit() : -1;
     bool ok = true;
     for (int i = 0; i < 2; ++i) {
         const auto outstanding = cameras[i].stats().outstanding();
-        std::printf("D6_CLEANUP round=%d cam=%s release_ret=0x%08x "
-                    "stop_ret=0x%08x deinit_ret=0x%08x outstanding=%llu\n",
-                    round, configs[i].name, static_cast<unsigned>(released[i]),
-                    static_cast<unsigned>(stopped[i]), static_cast<unsigned>(deinitialized[i]),
-                    number(outstanding));
-        if (released[i] || stopped[i] || deinitialized[i] || outstanding) ok = false;
+        std::printf("D7_CLEANUP round=%d cam=%s stop_ret=0x%08x "
+                    "deinit_ret=0x%08x outstanding=%llu\n",
+                    round, configs[i].name, static_cast<unsigned>(stopped[i]),
+                    static_cast<unsigned>(deinitialized[i]), number(outstanding));
+        if (stopped[i] || deinitialized[i] || outstanding) ok = false;
     }
     return ok;
 }
@@ -658,17 +665,18 @@ int main(int argc, char** argv)
     left.output_height = options.height;
     left.work_mode = VICAP_WORK_OFFLINE_MODE;
     left.ae_enable = K_FALSE;
+    left.output_buffer_num = output_buffer_count;
     auto& right = configs[1];
     right = left;
     right.name = "R";
     right.csi_index = 1;
     right.dev_id = VICAP_DEV_ID_1;
     for (const auto& c : configs) {
-        std::printf("D6_CONFIG cam=%s csi=%u dev=%d chn=0 mode=OFFLINE "
-                    "sensor=%ux%u@%u output=%ux%u buffers=%u ae=%d awb=%d dnr3=%d\n",
+        std::printf("D7_CONFIG cam=%s csi=%u dev=%d chn=0 mode=OFFLINE "
+                    "sensor=%ux%u@%u output=%ux%u input_buffers=%u output_buffers=%u ae=%d awb=%d dnr3=%d\n",
                     c.name, c.csi_index, static_cast<int>(c.dev_id),
                     c.sensor_width, c.sensor_height, c.sensor_fps,
-                    c.output_width, c.output_height, c.buffer_num,
+                    c.output_width, c.output_height, c.buffer_num, c.output_buffer_num,
                     static_cast<int>(c.ae_enable), static_cast<int>(c.awb_enable),
                     static_cast<int>(c.dnr3_enable));
     }
@@ -691,7 +699,7 @@ int main(int argc, char** argv)
     for (int round = 1; round <= options.rounds && !stop_requested; ++round) {
         // Fresh objects prevent a not-yet-initialized side showing last round's stats.
         CameraChannel cameras[2];
-        std::printf("D6_ROUND_BEGIN round=%d seconds=%d frame_log=%d\n",
+        std::printf("D7_ROUND_BEGIN round=%d seconds=%d frame_log=%d\n",
                     round, options.seconds, options.frame_log);
         int ret = 0;
         for (int i = 0; i < 2 && !ret && !stop_requested; ++i)
@@ -704,7 +712,7 @@ int main(int argc, char** argv)
         if (!ret && !stop_requested)
             ret = capture_round(cameras, configs, options, round, duration_complete);
         cleanup_ok = cleanup(cameras, configs, round);
-        std::printf("D6_ROUND_END round=%d run_ret=0x%08x cleanup_ok=%d "
+        std::printf("D7_ROUND_END round=%d run_ret=0x%08x cleanup_ok=%d "
                     "duration_complete=%d interrupted=%d\n", round,
                     static_cast<unsigned>(ret), cleanup_ok ? 1 : 0,
                     duration_complete ? 1 : 0, stop_requested ? 1 : 0);
@@ -716,14 +724,14 @@ int main(int argc, char** argv)
     }
     if (cleanup_ok) {
         const int ret = kd_mpi_vb_exit();
-        std::printf("D6_VB_EXIT ret=0x%08x\n", static_cast<unsigned>(ret));
+        std::printf("D7_VB_EXIT ret=0x%08x\n", static_cast<unsigned>(ret));
         if (ret) status = 1;
     } else {
-        std::puts("D6_CLEANUP_INCOMPLETE vb_exit_skipped=1");
+        std::puts("D7_CLEANUP_INCOMPLETE vb_exit_skipped=1");
     }
     // An interrupted run cannot be mistaken for a successful complete test.
     if (!status && stop_requested) status = 130;
-    std::printf("D6_EXIT status=%d completed_rounds=%d requested_rounds=%d interrupted=%d\n",
+    std::printf("D7_EXIT status=%d completed_rounds=%d requested_rounds=%d interrupted=%d\n",
                 status, completed_rounds, options.rounds, stop_requested ? 1 : 0);
     return status;
 }

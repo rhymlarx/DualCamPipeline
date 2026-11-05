@@ -6,7 +6,7 @@
 enum class CameraId : std::uint8_t { Left = 0, Right = 1 };
 
 // Identity is (round, camera_id, seq) within one application run.
-// Metadata owns no pixels; releasing the frame remains CameraChannel's job.
+// Metadata describes a frame; the accompanying FrameRef owns the lease.
 struct FrameMeta {
     CameraId camera_id{};
     std::uint32_t round = 0;

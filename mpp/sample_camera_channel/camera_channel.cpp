@@ -56,7 +56,7 @@ int CameraChannel::log_error(const char* operation, int ret) const
 
 int CameraChannel::init(const CameraConfig& config)
 {
-    if (needs_deinit_ || stream_attempted_ || frame_held_) {
+    if (needs_deinit_ || stream_attempted_ || stats_.outstanding()) {
         return log_error("init_state", APP_BAD_STATE);
     }
 
@@ -76,7 +76,9 @@ int CameraChannel::init(const CameraConfig& config)
         config.output_width % 8 != 0 ||
         config.output_height % 2 != 0 ||
         config.buffer_num < 3 ||
-        config.buffer_num > 16) {
+        config.buffer_num > 16 ||
+        (config.output_buffer_num != 0 &&
+         (config.output_buffer_num < 3 || config.output_buffer_num > 16))) {
         return log_error("config", APP_BAD_CONFIG);
     }
 
@@ -84,7 +86,6 @@ int CameraChannel::init(const CameraConfig& config)
     stats_ = {};
     sensor_info_ = {};
     held_frame_ = {};
-    release_fault_ = false;
 
     // 第一步：在指定 CSI 上探测传感器模式。
     k_vicap_probe_config probe{};
@@ -169,7 +170,7 @@ int CameraChannel::init(const CameraConfig& config)
 
     channel.chn_enable = K_TRUE;
     channel.pix_format = PIXEL_FORMAT_YUV_SEMIPLANAR_420;
-    channel.buffer_num = config_.buffer_num;
+    channel.buffer_num = config_.output_buffer_num ? config_.output_buffer_num : config_.buffer_num;
     channel.buffer_size = VB_ALIGN_UP(
         config_.output_width * config_.output_height * 3 / 2, 4096);
     channel.buffer_pool_id = VB_INVALID_POOLID;
@@ -207,7 +208,7 @@ int CameraChannel::init(const CameraConfig& config)
 int CameraChannel::start()
 {
     if (!initialized_ || started_ ||
-        stream_attempted_ || release_fault_) {
+        stream_attempted_ || stats_.release_failed) {
         return log_error("start_state", APP_BAD_STATE);
     }
 
@@ -228,67 +229,115 @@ int CameraChannel::start()
 int CameraChannel::get_frame(
     k_video_frame_info& frame, k_u32 timeout_ms)
 {
-    if (!started_ || frame_held_ ||
-        release_fault_ || timeout_ms == 0) {
+    if (stats().outstanding()) {
         return log_error("get_state", APP_BAD_STATE);
     }
 
     held_frame_ = {};
-    ++stats_.get_attempts;
+    const int ret = dump_frame(held_frame_, timeout_ms);
+    if (ret == 0) {
+        frame_held_ = true;
+        frame = held_frame_;
+    }
+    return ret;
+}
 
-    const int ret = kd_mpi_vicap_dump_frame(
-        config_.dev_id,
-        VICAP_CHN_ID_0,
-        VICAP_DUMP_YUV,
-        &held_frame_,
-        timeout_ms);
-
-    if (ret != 0) {
-        ++stats_.get_failed;
-        // 由 main 限制错误日志频率。
-        return ret;
+int CameraChannel::get_frame(FrameRef& frame, k_u32 timeout_ms)
+{
+    if (frame_held_ || frame) {
+        return log_error("get_lease_state", APP_BAD_STATE);
     }
 
-    frame_held_ = true;
-    ++stats_.acquired;
+    k_video_frame_info descriptor{};
+    const int ret = dump_frame(descriptor, timeout_ms);
+    if (ret == 0) {
+        frame = FrameRef(*this, descriptor);
+    }
+    return ret;
+}
 
-    // 只复制描述符，不复制 Y/UV 像素数据。
-    frame = held_frame_;
-    return 0;
+int CameraChannel::dump_frame(k_video_frame_info& frame, k_u32 timeout_ms)
+{
+    if (!started_ || timeout_ms == 0) {
+        return log_error("get_state", APP_BAD_STATE);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        if (stats_.release_failed) return APP_RELEASE_UNCERTAIN;
+        ++stats_.get_attempts;
+    }
+
+    // A blocking dump must allow another task to return an earlier frame.
+    const int ret = kd_mpi_vicap_dump_frame(
+        config_.dev_id, VICAP_CHN_ID_0, VICAP_DUMP_YUV, &frame, timeout_ms);
+
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (ret == 0) {
+        ++stats_.acquired;
+        const auto held = stats_.outstanding();
+        if (held > stats_.peak_held) stats_.peak_held = held;
+    } else {
+        ++stats_.get_failed;
+    }
+    return ret;
+}
+
+int CameraChannel::return_frame(const k_video_frame_info& frame)
+{
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    const int ret = kd_mpi_vicap_dump_release(config_.dev_id, VICAP_CHN_ID_0, &frame);
+    if (ret == 0) {
+        ++stats_.released;
+        return 0;
+    }
+
+    // The SDK does not specify retry semantics. Keep this lease outstanding
+    // and allow other leases to return once, without retrying the failed one.
+    ++stats_.release_failed;
+    return log_error("dump_release", ret);
 }
 
 int CameraChannel::release_frame()
 {
-    if (release_fault_) {
-        return APP_RELEASE_UNCERTAIN;
+    if (stats().release_failed) return APP_RELEASE_UNCERTAIN;
+    if (!frame_held_) return 0;
+
+    const int ret = return_frame(held_frame_);
+    if (ret == 0) {
+        frame_held_ = false;
+        held_frame_ = {};
     }
+    return ret;
+}
 
-    // 没有持有帧时重复调用，不再次调用底层 release。
-    if (!frame_held_) {
-        return 0;
-    }
+CameraStats CameraChannel::stats() const
+{
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return stats_;
+}
 
-    const int ret = kd_mpi_vicap_dump_release(
-        config_.dev_id, VICAP_CHN_ID_0, &held_frame_);
+void CameraChannel::count_duplicate_release()
+{
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    ++stats_.duplicate_releases;
+}
 
-    if (ret != 0) {
-        ++stats_.release_failed;
-        release_fault_ = true;
+int FrameRef::reset() noexcept
+{
+    if (!std::exchange(active_, false)) return 0;
+    return camera_->return_frame(frame_);
+}
 
-        // 保留描述符和 outstanding，不伪造归还成功。
-        return log_error("dump_release", ret);
-    }
-
-    ++stats_.released;
-    frame_held_ = false;
-    held_frame_ = {};
-
-    return 0;
+int FrameRef::release() noexcept
+{
+    if (!active_ && camera_) camera_->count_duplicate_release();
+    return reset();
 }
 
 int CameraChannel::stop()
 {
-    if (frame_held_ || release_fault_) {
+    if (stats_.outstanding()) {
         return log_error("stop_with_frame", APP_BAD_STATE);
     }
 
@@ -310,7 +359,7 @@ int CameraChannel::stop()
 
 int CameraChannel::deinit()
 {
-    if (stream_attempted_ || frame_held_ || release_fault_) {
+    if (stream_attempted_ || stats_.outstanding()) {
         return log_error("deinit_state", APP_BAD_STATE);
     }
 

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <utility>
 
 enum class QueueResult { Ok, Timeout, Closed };
 
@@ -26,18 +27,13 @@ public:
     // A negative timeout waits until the operation can proceed or the queue closes.
     QueueResult push(const T& value, std::chrono::milliseconds timeout = forever)
     {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (!wait(lock, timeout, [this] { return stats_.closed || stats_.depth < Capacity; })) {
-            ++stats_.push_timeouts;
-            return QueueResult::Timeout;
-        }
-        if (stats_.closed) return QueueResult::Closed;
-        items_[(head_ + stats_.depth) % Capacity] = value;
-        ++stats_.depth;
-        ++stats_.pushed;
-        if (stats_.depth > stats_.peak) stats_.peak = stats_.depth;
-        changed_.notify_all();
-        return QueueResult::Ok;
+        return push_impl(value, timeout);
+    }
+
+    // On timeout or closure the caller keeps ownership.
+    QueueResult push(T&& value, std::chrono::milliseconds timeout = forever)
+    {
+        return push_impl(std::move(value), timeout);
     }
 
     // Closing rejects pushes immediately and allows queued items to drain in FIFO order.
@@ -47,11 +43,14 @@ public:
         if (!wait(lock, timeout, [this] { return stats_.closed || stats_.depth != 0; }))
             return QueueResult::Timeout;
         if (stats_.depth == 0) return QueueResult::Closed;
-        value = items_[head_];
+        T item = std::move(items_[head_]);
         head_ = (head_ + 1) % Capacity;
         --stats_.depth;
         ++stats_.popped;
+        lock.unlock();
         changed_.notify_all();
+        // Replacing the caller's previous value may invoke a frame release.
+        value = std::move(item);
         return QueueResult::Ok;
     }
 
@@ -76,6 +75,23 @@ public:
 
 private:
     static constexpr std::chrono::milliseconds forever{-1};
+
+    template <typename Value>
+    QueueResult push_impl(Value&& value, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!wait(lock, timeout, [this] { return stats_.closed || stats_.depth < Capacity; })) {
+            ++stats_.push_timeouts;
+            return QueueResult::Timeout;
+        }
+        if (stats_.closed) return QueueResult::Closed;
+        items_[(head_ + stats_.depth) % Capacity] = std::forward<Value>(value);
+        ++stats_.depth;
+        ++stats_.pushed;
+        if (stats_.depth > stats_.peak) stats_.peak = stats_.depth;
+        changed_.notify_all();
+        return QueueResult::Ok;
+    }
 
     template <typename Ready>
     bool wait(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout, Ready ready)

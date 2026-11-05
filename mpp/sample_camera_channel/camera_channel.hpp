@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
+
+#include "frame_ref.hpp"
 
 #include "mpi_vicap_api.h"
 
@@ -31,6 +34,7 @@ struct CameraConfig {
     k_bool dnr3_enable = K_TRUE;
 
     k_vicap_mirror mirror = VICAP_MIRROR_NONE;
+    k_u32 output_buffer_num = 0; // 0 reuses buffer_num for the output pool.
 };
 
 struct CameraStats {
@@ -39,6 +43,8 @@ struct CameraStats {
     std::uint64_t released = 0;
     std::uint64_t get_failed = 0;
     std::uint64_t release_failed = 0;
+    std::uint64_t peak_held = 0;
+    std::uint64_t duplicate_releases = 0;
 
     std::uint64_t outstanding() const
     {
@@ -46,11 +52,8 @@ struct CameraStats {
     }
 };
 
-// D3 版本：
-// 1. 仅支持一个线程调用。
-// 2. 固定使用 CHN0。
-// 3. 最多同时持有一帧。
-// 4. 生命周期由 main 显式管理，必须调用 close()。
+// CHN0 only. One producer may dump frames while downstream tasks return leases.
+// Lifecycle operations run with workers stopped. Use one get_frame overload per run.
 class CameraChannel {
 public:
     CameraChannel() = default;
@@ -67,6 +70,9 @@ public:
     // 调用者只能借用其中地址，release_frame 后不可再访问。
     int get_frame(k_video_frame_info& frame, k_u32 timeout_ms);
 
+    // Transfers a successful dump to an empty, movable owner.
+    int get_frame(FrameRef& frame, k_u32 timeout_ms);
+
     // 归还内部保存的原始描述符，避免调用者传错帧。
     int release_frame();
 
@@ -76,15 +82,18 @@ public:
     // 正常顺序：归还当前帧 -> stop -> deinit。
     int close();
 
-    const CameraStats& stats() const
-    {
-        return stats_;
-    }
+    CameraStats stats() const;
 
 private:
+    friend class FrameRef;
+
+    int dump_frame(k_video_frame_info& frame, k_u32 timeout_ms);
+    int return_frame(const k_video_frame_info& frame);
+    void count_duplicate_release();
     int log_error(const char* operation, int ret) const;
 
     CameraConfig config_{};
+    mutable std::mutex stats_mutex_;
     CameraStats stats_{};
 
     k_vicap_sensor_info sensor_info_{};
@@ -98,7 +107,4 @@ private:
 
     bool frame_held_ = false;
 
-    // 归还失败后的 SDK 所有权语义尚未确认，
-    // 保留现场，不盲目重复释放或继续取帧。
-    bool release_fault_ = false;
 };
