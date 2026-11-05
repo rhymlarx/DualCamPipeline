@@ -1,0 +1,95 @@
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+enum class QueueResult { Ok, Timeout, Closed };
+
+template <typename T, std::size_t Capacity>
+class BoundedQueue {
+    static_assert(Capacity > 0);
+
+public:
+    struct Stats {
+        std::size_t depth = 0;
+        std::size_t peak = 0;
+        std::uint64_t pushed = 0;
+        std::uint64_t popped = 0;
+        std::uint64_t push_timeouts = 0;
+        bool closed = false;
+    };
+
+    // A negative timeout waits until the operation can proceed or the queue closes.
+    QueueResult push(const T& value, std::chrono::milliseconds timeout = forever)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!wait(lock, timeout, [this] { return stats_.closed || stats_.depth < Capacity; })) {
+            ++stats_.push_timeouts;
+            return QueueResult::Timeout;
+        }
+        if (stats_.closed) return QueueResult::Closed;
+        items_[(head_ + stats_.depth) % Capacity] = value;
+        ++stats_.depth;
+        ++stats_.pushed;
+        if (stats_.depth > stats_.peak) stats_.peak = stats_.depth;
+        changed_.notify_all();
+        return QueueResult::Ok;
+    }
+
+    // Closing rejects pushes immediately and allows queued items to drain in FIFO order.
+    QueueResult pop(T& value, std::chrono::milliseconds timeout = forever)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!wait(lock, timeout, [this] { return stats_.closed || stats_.depth != 0; }))
+            return QueueResult::Timeout;
+        if (stats_.depth == 0) return QueueResult::Closed;
+        value = items_[head_];
+        head_ = (head_ + 1) % Capacity;
+        --stats_.depth;
+        ++stats_.popped;
+        changed_.notify_all();
+        return QueueResult::Ok;
+    }
+
+    void close()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.closed = true;
+        changed_.notify_all();
+    }
+
+    bool wait_closed_for(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return wait(lock, timeout, [this] { return stats_.closed; });
+    }
+
+    Stats stats() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stats_;
+    }
+
+private:
+    static constexpr std::chrono::milliseconds forever{-1};
+
+    template <typename Ready>
+    bool wait(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout, Ready ready)
+    {
+        if (timeout.count() < 0) {
+            changed_.wait(lock, ready);
+            return true;
+        }
+        return changed_.wait_for(lock, timeout, ready);
+    }
+
+    std::array<T, Capacity> items_{};
+    std::size_t head_ = 0;
+    Stats stats_{};
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+};

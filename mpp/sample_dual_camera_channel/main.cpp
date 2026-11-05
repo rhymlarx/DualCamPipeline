@@ -1,6 +1,9 @@
-// D4: both devices stream concurrently; this single thread retrieves L/R in turn.
-// No frame pairing or exposure synchronization is implied by the retrieval order.
+// D6: independent capture workers pass metadata to a bounded mock pipeline.
 #include "camera_channel.hpp"
+#include "frame_meta.hpp"
+#include "bounded_queue.hpp"
+#include <atomic>
+#include <pthread.h>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -16,7 +19,8 @@
 #include "mpi_sensor_api.h"
 
 namespace {
-volatile sig_atomic_t stop_requested = 0;
+static_assert(std::atomic<int>::is_always_lock_free);
+std::atomic<int> stop_requested{0};
 struct Options {
     int seconds = 10;
     int rounds = 1;
@@ -28,14 +32,30 @@ struct Options {
     int exp_us = 10000;
     int gain = 1; // Integer analog gain multiplier, kept simple for D4.
 };
+// One trace per side, reset at the beginning of every round.
+struct CaptureTrace {
+    bool has_last = false;
+    FrameMeta last{};
+    std::uint64_t samples = 0;
+    std::uint64_t get_call_sum_us = 0;
+    std::uint64_t get_call_max_us = 0;
+    std::uint64_t clock_errors = 0;
+    std::uint64_t timestamp_backwards = 0;
+    std::uint64_t seq_errors = 0;
+
+    double get_call_avg_us() const
+    {
+        return samples ? static_cast<double>(get_call_sum_us) / samples : 0.0;
+    }
+};
 unsigned long long number(std::uint64_t n)
 {
     return static_cast<unsigned long long>(n);
 }
-void handle_signal(int) { stop_requested = 1; }
+void handle_signal(int) { stop_requested.store(1, std::memory_order_relaxed); }
 int error(const char* op, int ret)
 {
-    std::printf("D4_ERROR op=%s ret=0x%08x\n", op, static_cast<unsigned>(ret));
+    std::printf("D6_ERROR op=%s ret=0x%08x\n", op, static_cast<unsigned>(ret));
     return ret;
 }
 bool monotonic_us(std::uint64_t& value)
@@ -47,6 +67,31 @@ bool monotonic_us(std::uint64_t& value)
     }
     value = static_cast<std::uint64_t>(ts.tv_sec) * 1000000ULL
           + static_cast<std::uint64_t>(ts.tv_nsec) / 1000ULL;
+    return true;
+}
+bool measure_clock_cost()
+{
+    constexpr unsigned reads = 1000;
+    timespec resolution{};
+    if (clock_getres(CLOCK_MONOTONIC, &resolution) != 0) {
+        error("clock_getres", errno);
+        return false;
+    }
+    std::uint64_t first = 0, previous = 0, current = 0, max_gap = 0;
+    if (!monotonic_us(first)) return false;
+    previous = first;
+    for (unsigned i = 0; i < reads; ++i) {
+        if (!monotonic_us(current) || current < previous) return false;
+        const auto gap = current - previous;
+        if (gap > max_gap) max_gap = gap;
+        previous = current;
+    }
+    // Includes loop overhead and scheduling; not a pure clock syscall benchmark.
+    std::printf("D6_CLOCK reads=%u reported_resolution_ns=%llu "
+                "clock_loop_avg_us=%.3f max_gap_us=%llu\n", reads,
+                number(static_cast<std::uint64_t>(resolution.tv_sec) * 1000000000ULL +
+                       static_cast<std::uint64_t>(resolution.tv_nsec)),
+                (current - first) / static_cast<double>(reads), number(max_gap));
     return true;
 }
 void usage(const char* program)
@@ -116,7 +161,7 @@ int init_vb()
     ret = kd_mpi_vb_set_supplement_config(&supplement);
     if (ret) return error("vb_set_supplement", ret);
     ret = kd_mpi_vb_init();
-    std::printf("D4_VB_INIT ret=0x%08x\n", static_cast<unsigned>(ret));
+    std::printf("D6_VB_INIT ret=0x%08x\n", static_cast<unsigned>(ret));
     return ret;
 }
 
@@ -143,7 +188,7 @@ int set_manual_sensor(const CameraConfig& c, const Options& o)
     if (!ret) ret = kd_mpi_sensor_again_set(attr.sensor_fd, gain);
     if (!ret) ret = kd_mpi_sensor_intg_time_get(attr.sensor_fd, &exposure);
     if (!ret) ret = kd_mpi_sensor_again_get(attr.sensor_fd, &gain);
-    std::printf("D4_MANUAL cam=%s requested_exp_us=%d requested_again=%d "
+    std::printf("D6_MANUAL cam=%s requested_exp_us=%d requested_again=%d "
                 "readback_exp_us=%.1f readback_again=%.3f ret=0x%08x\n",
                 c.name, o.exp_us, o.gain, exposure.intg_time[0] * 1000000.0,
                 static_cast<double>(gain.gain[0]), static_cast<unsigned>(ret));
@@ -195,7 +240,7 @@ int save_frame(const k_video_frame_info& frame, const CameraConfig& c,
         std::snprintf(path, sizeof(path), "%s.pgm", base);
         std::remove(path);
     }
-    std::printf("D4_SAVE cam=%s seq=%llu base=%s raw_bytes=%llu ret=0x%08x\n",
+    std::printf("D6_SAVE cam=%s seq=%llu base=%s raw_bytes=%llu ret=0x%08x\n",
                 c.name, number(seq), base,
                 number(static_cast<std::uint64_t>(v.width) * v.height * 3 / 2),
                 static_cast<unsigned>(ret));
@@ -206,127 +251,365 @@ int save_frame(const k_video_frame_info& frame, const CameraConfig& c,
 // even if the frame layout is wrong. The descriptor is safe to print after release;
 // its pixel addresses must never be dereferenced after release.
 int capture_one(CameraChannel& camera, const CameraConfig& config,
-                const Options& o, int round, int& consecutive_failures, bool& saved)
+                const Options& o, int round, int& consecutive_failures, bool& saved,
+                CaptureTrace& trace, FrameMeta& queued_meta)
 {
     k_video_frame_info frame{};
+    std::uint64_t t_before = 0, t_after = 0;
+    if (!monotonic_us(t_before)) {
+        ++trace.clock_errors;
+        std::printf("D6_ERROR round=%d cam=%s op=clock_before seq=none last_seq=%llu\n",
+                    round, config.name, number(camera.stats().acquired));
+        return -1; // No successful get, so no newly held frame.
+    }
     int ret = camera.get_frame(frame, 1000);
+    const bool after_clock_ok = monotonic_us(t_after); // Before checks, logs or saving.
+    if (!after_clock_ok) {
+        ++trace.clock_errors;
+        std::printf("D6_ERROR round=%d cam=%s op=clock_after seq_valid=%d seq=%llu ret_get=0x%08x\n",
+                    round, config.name, ret == 0 ? 1 : 0, number(camera.stats().acquired),
+                    static_cast<unsigned>(ret));
+    }
     if (ret) {
         ++consecutive_failures;
-        const auto failures = camera.stats().get_failed;
+        const auto& stats = camera.stats();
+        const auto failures = stats.get_failed;
         if (failures <= 5 || failures % 30 == 0 || consecutive_failures >= 5) {
-            std::printf("D4_GET_FAIL round=%d cam=%s consecutive=%d total=%llu "
-                        "ret=0x%08x\n", round, config.name, consecutive_failures,
-                        number(failures), static_cast<unsigned>(ret));
+            std::printf("D6_GET_FAIL round=%d cam=%s seq=none last_seq=%llu attempt=%llu "
+                        "consecutive=%d total=%llu ret=0x%08x\n", round, config.name,
+                        number(stats.acquired), number(stats.get_attempts),
+                        consecutive_failures, number(failures), static_cast<unsigned>(ret));
         }
-        if (consecutive_failures >= 5) return ret;
+        if (!after_clock_ok || consecutive_failures >= 5) return ret;
         usleep(10000); // Avoid busy retry if the SDK returns immediately.
         return 0;     // The cumulative error still fails the round's final result.
     }
     consecutive_failures = 0;
-    const bool layout_ok = frame.v_frame.width == config.output_width &&
-        frame.v_frame.height == config.output_height &&
-        frame.v_frame.pixel_format == PIXEL_FORMAT_YUV_SEMIPLANAR_420;
+    const auto& v = frame.v_frame;
+    FrameMeta meta{};
+    meta.camera_id = config.dev_id == VICAP_DEV_ID_0 ? CameraId::Left : CameraId::Right;
+    meta.round = static_cast<std::uint32_t>(round);
+    meta.csi_index = config.csi_index;
+    meta.dev_id = static_cast<std::uint32_t>(config.dev_id);
+    meta.seq = camera.stats().acquired; // Each CameraChannel has its own counter.
+    meta.arrival_us = t_after;
+    meta.width = v.width;
+    meta.height = v.height;
+    meta.pixel_format = v.pixel_format;
+    for (int p = 0; p < 3; ++p) meta.stride[p] = v.stride[p];
+    meta.pool_id = frame.pool_id;
+
+    int meta_ret = after_clock_ok ? 0 : -1;
+    std::uint64_t get_call_us = 0;
+    if (after_clock_ok) {
+        if (t_after < t_before || (trace.has_last && t_after < trace.last.arrival_us)) {
+            ++trace.timestamp_backwards;
+            meta_ret = -1;
+            std::printf("D6_ERROR round=%d cam=%s op=timestamp_backwards seq=%llu "
+                        "before_us=%llu arrival_us=%llu previous_us=%llu\n",
+                        round, config.name, number(meta.seq), number(t_before),
+                        number(t_after), number(trace.last.arrival_us));
+        } else {
+            get_call_us = t_after - t_before;
+            ++trace.samples;
+            trace.get_call_sum_us += get_call_us;
+            if (get_call_us > trace.get_call_max_us) trace.get_call_max_us = get_call_us;
+        }
+        if (meta.seq != (trace.has_last ? trace.last.seq + 1 : 1)) {
+            ++trace.seq_errors;
+            meta_ret = -1;
+            std::printf("D6_ERROR round=%d cam=%s op=sequence seq=%llu previous_seq=%llu\n",
+                        round, config.name, number(meta.seq), number(trace.last.seq));
+        }
+        trace.last = meta;
+        trace.has_last = true;
+    }
+    const bool layout_ok = meta.width == config.output_width &&
+        meta.height == config.output_height &&
+        meta.pixel_format == PIXEL_FORMAT_YUV_SEMIPLANAR_420;
     int save_ret = 0;
-    if (layout_ok && o.save_seq && camera.stats().acquired == static_cast<unsigned>(o.save_seq)) {
-        save_ret = save_frame(frame, config, o, round, camera.stats().acquired);
+    if (!meta_ret && layout_ok && o.save_seq && meta.seq == static_cast<unsigned>(o.save_seq)) {
+        save_ret = save_frame(frame, config, o, round, meta.seq);
         saved = save_ret == 0;
     }
-    ret = camera.release_frame(); // Always attempt release, including save failure.
-    if (ret) return ret;
-    if (save_ret) return save_ret;
-    if (camera.stats().acquired == 1 || o.frame_log || !layout_ok) {
-        std::printf("D4_FRAME round=%d cam=%s seq=%llu size=%ux%u fmt=%d "
-                    "stride=[%u,%u,%u] pool=%u phys=[0x%llx,0x%llx]\n",
-                    round, config.name, number(camera.stats().acquired),
-                    frame.v_frame.width, frame.v_frame.height,
-                    static_cast<int>(frame.v_frame.pixel_format),
-                    frame.v_frame.stride[0], frame.v_frame.stride[1],
-                    frame.v_frame.stride[2], static_cast<unsigned>(frame.pool_id),
-                    number(frame.v_frame.phys_addr[0]), number(frame.v_frame.phys_addr[1]));
+    ret = camera.release_frame(); // Always attempt release, including metadata/clock failure.
+    if (ret) {
+        std::printf("D6_ERROR round=%d cam=%s op=release seq=%llu ret=0x%08x\n",
+                    round, config.name, number(meta.seq), static_cast<unsigned>(ret));
+        return ret;
+    }
+    if (meta_ret) return meta_ret;
+    if (save_ret) {
+        std::printf("D6_ERROR round=%d cam=%s op=save seq=%llu ret=0x%08x\n",
+                    round, config.name, number(meta.seq), static_cast<unsigned>(save_ret));
+        return save_ret;
+    }
+    if (meta.seq == 1 || o.frame_log || !layout_ok) {
+        std::printf("D6_FRAME round=%u cam=%s csi=%u dev=%u chn=%u seq=%llu "
+                    "arrival_us=%llu get_call_us=%llu width=%u height=%u fmt=%d "
+                    "stride0=%u stride1=%u stride2=%u pool=%u\n",
+                    meta.round, config.name, meta.csi_index, meta.dev_id, meta.chn_id,
+                    number(meta.seq), number(meta.arrival_us), number(get_call_us),
+                    meta.width, meta.height, static_cast<int>(meta.pixel_format),
+                    meta.stride[0], meta.stride[1], meta.stride[2], meta.pool_id);
     }
     if (!layout_ok) {
-        std::printf("D4_ERROR op=frame_layout cam=%s expected=%ux%u\n",
-                    config.name, config.output_width, config.output_height);
+        std::printf("D6_ERROR round=%d cam=%s op=frame_layout seq=%llu expected=%ux%u\n",
+                    round, config.name, number(meta.seq), config.output_width, config.output_height);
         return -1;
     }
+    queued_meta = meta; // Only valid metadata, after successful SDK release.
     return 0;
+}
+
+using namespace std::chrono_literals;
+constexpr std::size_t input_capacity = 4;
+constexpr std::size_t output_capacity = 2;
+constexpr std::size_t task_stack_bytes = 64 * 1024;
+
+struct MockPair {
+    FrameMeta left;
+    FrameMeta right;
+};
+
+struct RoundTasks {
+    CameraChannel (&cameras)[2];
+    const CameraConfig (&configs)[2];
+    const Options& options;
+    int round;
+    std::uint64_t start_us;
+    BoundedQueue<FrameMeta, input_capacity> input[2]{};
+    BoundedQueue<MockPair, output_capacity> output{};
+    CaptureTrace traces[2]{};
+    bool saved[2]{};
+    std::atomic<std::uint64_t> acquired[2]{};
+    std::atomic<int> result{0};
+    std::uint64_t unmatched[2]{};
+    std::uint64_t consumed = 0;
+    bool duration_complete = false;
+    bool monitor_clock_ok = true;
+
+    void stop(int ret = 0)
+    {
+        if (ret) {
+            int expected = 0;
+            result.compare_exchange_strong(expected, ret);
+        }
+        input[0].close();
+        input[1].close();
+    }
+};
+
+struct CaptureArgs {
+    RoundTasks& tasks;
+    int side;
+};
+
+void* capture_task(void* arg)
+{
+    const auto& a = *static_cast<CaptureArgs*>(arg);
+    auto& t = a.tasks;
+    const int i = a.side;
+    auto& input = t.input[i];
+    int consecutive_failures = 0;
+    while (!input.stats().closed) {
+        FrameMeta meta{};
+        const int ret = capture_one(t.cameras[i], t.configs[i], t.options, t.round,
+                                    consecutive_failures, t.saved[i], t.traces[i], meta);
+        t.acquired[i].store(t.cameras[i].stats().acquired, std::memory_order_relaxed);
+        if (ret) {
+            t.stop(ret);
+            break;
+        }
+        // Timeout drops the newest metadata. The VICAP frame was already released.
+        if (meta.seq && input.push(meta, 10ms) == QueueResult::Closed) break;
+    }
+    std::printf("D6_TASK_EXIT round=%d task=%sCaptureTask\n",
+                t.round, i == 0 ? "Left" : "Right");
+    return nullptr;
+}
+
+void* coordinator_task(void* arg)
+{
+    auto& t = *static_cast<RoundTasks*>(arg);
+    MockPair pair{};
+    // One FIFO item per side is enough for this mock pipeline.
+    while (t.input[0].pop(pair.left) == QueueResult::Ok) {
+        if (t.input[1].pop(pair.right) == QueueResult::Closed) {
+            ++t.unmatched[0]; // This left item was already removed.
+            break;
+        }
+        t.output.push(pair);
+    }
+    // Both inputs are closing. Account for any tail with no opposite-side item.
+    FrameMeta tail{};
+    for (int i = 0; i < 2; ++i)
+        while (t.input[i].pop(tail) == QueueResult::Ok) ++t.unmatched[i];
+
+    t.output.close();
+    std::printf("D6_TASK_EXIT round=%d task=CoordinatorTask unmatched_l=%llu unmatched_r=%llu\n",
+                t.round, number(t.unmatched[0]), number(t.unmatched[1]));
+    return nullptr;
+}
+
+void* mock_consumer_task(void* arg)
+{
+    auto& t = *static_cast<RoundTasks*>(arg);
+    MockPair pair{};
+    while (t.output.pop(pair) == QueueResult::Ok) {
+        ++t.consumed;
+        if (t.consumed == 1)
+            std::printf("D6_FIRST_PAIR round=%d left_seq=%llu right_seq=%llu\n",
+                        t.round, number(pair.left.seq), number(pair.right.seq));
+    }
+    std::printf("D6_TASK_EXIT round=%d task=MockConsumerTask consumed=%llu\n",
+                t.round, number(t.consumed));
+    return nullptr;
+}
+
+void* monitor_task(void* arg)
+{
+    auto& t = *static_cast<RoundTasks*>(arg);
+    const auto duration_us = static_cast<std::uint64_t>(t.options.seconds) * 1000000ULL;
+    auto previous_us = t.start_us;
+    auto window_start = t.start_us;
+    std::uint64_t previous_frames[2]{};
+    // A bounded sleep observes SIGINT safely. Queue closure wakes this wait early.
+    do {
+        if (stop_requested.load(std::memory_order_relaxed)) {
+            t.stop();
+            break;
+        }
+        std::uint64_t now = 0;
+        if (!monotonic_us(now) || now < previous_us) {
+            t.monitor_clock_ok = false;
+            error("monitor_clock", -1);
+            t.stop(-1);
+            break;
+        }
+        previous_us = now;
+        const auto dt = now - window_start;
+        if (dt >= 1000000ULL) {
+            double fps[2]{};
+            for (int i = 0; i < 2; ++i) {
+                const auto frames = t.acquired[i].load(std::memory_order_relaxed);
+                fps[i] = (frames - previous_frames[i]) * 1000000.0 / dt;
+                previous_frames[i] = frames;
+            }
+            const auto left = t.input[0].stats();
+            const auto right = t.input[1].stats();
+            const auto output = t.output.stats();
+            std::printf("D6_MONITOR round=%d fps_l=%.2f fps_r=%.2f depth_l=%zu/%zu depth_r=%zu/%zu "
+                        "depth_out=%zu/%zu peak_l=%zu peak_r=%zu peak_out=%zu drops_l=%llu drops_r=%llu\n",
+                        t.round, fps[0], fps[1], left.depth, input_capacity,
+                        right.depth, input_capacity, output.depth, output_capacity,
+                        left.peak, right.peak, output.peak,
+                        number(left.push_timeouts), number(right.push_timeouts));
+            window_start = now;
+        }
+        if (now - t.start_us >= duration_us) {
+            t.duration_complete = true;
+            t.stop();
+            break;
+        }
+    } while (!t.input[0].wait_closed_for(100ms));
+    std::printf("D6_TASK_EXIT round=%d task=MonitorTask\n", t.round);
+    return nullptr;
 }
 
 int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
                   const Options& o, int round, bool& duration_complete)
 {
     std::uint64_t start = 0;
-    bool clock_ok = monotonic_us(start);
-    std::uint64_t now = start, window_start = start;
-    std::uint64_t window_frames[2]{};
-    int consecutive_failures[2]{};
-    bool saved[2]{};
-    int result = clock_ok ? 0 : -1;
-    const auto duration = static_cast<std::uint64_t>(o.seconds) * 1000000ULL;
-    duration_complete = false;
-    while (result == 0 && !stop_requested) {
-        // Check time and interruption before each blocking get, not just before L.
-        for (int i = 0; i < 2 && !stop_requested; ++i) {
-            if (!monotonic_us(now)) {
-                clock_ok = false;
-                result = -1;
+    if (!monotonic_us(start)) return -1;
+    RoundTasks t{cameras, configs, o, round, start};
+    CaptureArgs capture_args[]{{t, 0}, {t, 1}};
+    // Start downstream first, so a producer always has a consumer.
+    struct Task {
+        const char* name;
+        void* (*entry)(void*);
+        void* arg;
+        pthread_t thread{};
+    } tasks[]{
+        {"MockConsumerTask", mock_consumer_task, &t},
+        {"CoordinatorTask", coordinator_task, &t},
+        {"LeftCaptureTask", capture_task, &capture_args[0]},
+        {"RightCaptureTask", capture_task, &capture_args[1]},
+        {"MonitorTask", monitor_task, &t},
+    };
+    pthread_attr_t attrs;
+    int ret = pthread_attr_init(&attrs);
+    std::size_t started = 0;
+    if (ret == 0) {
+        ret = pthread_attr_setstacksize(&attrs, task_stack_bytes);
+        for (; !ret && started < sizeof(tasks) / sizeof(tasks[0]); ++started) {
+            auto& task = tasks[started];
+            ret = pthread_create(&task.thread, &attrs, task.entry, task.arg);
+            if (ret) {
+                std::printf("D6_TASK_START_ERROR round=%d task=%s ret=%d\n", round, task.name, ret);
                 break;
             }
-            if (now - start >= duration) {
-                duration_complete = true;
-                break;
-            }
-            result = capture_one(cameras[i], configs[i], o, round,
-                                 consecutive_failures[i], saved[i]);
-            if (result) break;
+            std::printf("D6_TASK_START round=%d task=%s priority=inherit stack_bytes=%zu\n",
+                        round, task.name, task_stack_bytes);
         }
-        if (clock_ok && !monotonic_us(now)) {
-            clock_ok = false;
-            result = -1;
-        }
-        if (clock_ok && now - window_start >= 1000000ULL) {
-            const auto dt = now - window_start;
-            for (int i = 0; i < 2; ++i) {
-                const auto& s = cameras[i].stats();
-                const double fps = (s.acquired - window_frames[i]) * 1000000.0 / dt;
-                std::printf("D4_FPS round=%d cam=%s dt_ms=%.1f fps=%.2f "
-                            "acquired=%llu released=%llu get_failed=%llu "
-                            "release_failed=%llu outstanding=%llu\n",
-                            round, configs[i].name, dt / 1000.0, fps,
-                            number(s.acquired), number(s.released), number(s.get_failed),
-                            number(s.release_failed), number(s.outstanding()));
-                window_frames[i] = s.acquired;
-            }
-            window_start = now;
-        }
-        if (clock_ok && now - start >= duration) duration_complete = true;
-        if (duration_complete) break;
+        pthread_attr_destroy(&attrs);
     }
-    if (clock_ok && !monotonic_us(now)) {
-        clock_ok = false;
-        result = -1;
+    if (ret) {
+        t.stop(error("task_start", ret));
+        if (started < 2) t.output.close(); // No coordinator owns the output queue.
     }
-    // Both averages use the same measured interval, excluding init/start/cleanup.
-    const double elapsed = clock_ok ? (now - start) / 1000000.0 : -1.0;
+
+    // Join upstream first. No camera or queue may be destroyed while a worker uses it.
+    constexpr std::size_t join_order[]{2, 3, 1, 0, 4};
+    for (const auto i : join_order) {
+        if (i >= started) continue;
+        const int join_ret = pthread_join(tasks[i].thread, nullptr);
+        if (join_ret) {
+            error("pthread_join", join_ret);
+            std::abort();
+        }
+        std::printf("D6_TASK_JOIN round=%d task=%s\n", round, tasks[i].name);
+    }
+
+    std::uint64_t end = 0;
+    const bool clock_ok = monotonic_us(end) && end >= start && t.monitor_clock_ok &&
+        !t.traces[0].clock_errors && !t.traces[1].clock_errors &&
+        !t.traces[0].timestamp_backwards && !t.traces[1].timestamp_backwards;
+    const double elapsed = clock_ok ? (end - start) / 1000000.0 : -1.0;
+    duration_complete = t.duration_complete;
+    int result = t.result.load();
+    const auto output = t.output.stats();
+    bool drained = output.closed && output.depth == 0 &&
+        output.pushed == output.popped && output.popped == t.consumed;
     for (int i = 0; i < 2; ++i) {
+        const auto input = t.input[i].stats();
         const auto& s = cameras[i].stats();
+        const auto& trace = t.traces[i];
         const double fps = elapsed > 0 ? s.acquired / elapsed : -1.0;
-        std::printf("D4_SUMMARY round=%d cam=%s elapsed_s=%.3f avg_fps=%.2f "
-                    "fps_ge_28=%d attempts=%llu acquired=%llu released=%llu "
-                    "get_failed=%llu release_failed=%llu outstanding=%llu "
-                    "duration_complete=%d interrupted=%d clock_ok=%d\n",
-                    round, configs[i].name, elapsed, fps, fps >= 28.0 ? 1 : 0,
-                    number(s.get_attempts), number(s.acquired), number(s.released),
-                    number(s.get_failed), number(s.release_failed), number(s.outstanding()),
-                    duration_complete ? 1 : 0, stop_requested ? 1 : 0, clock_ok ? 1 : 0);
-        if (o.save_seq) {
-            std::printf("D4_SAVE_SUMMARY cam=%s requested_seq=%d saved=%d\n",
-                        configs[i].name, o.save_seq, saved[i] ? 1 : 0);
-            if (!saved[i]) result = -1;
-        }
-        // FPS is reported separately: status=0 alone is not the D4 acceptance result.
-        if (!s.acquired || s.get_failed || s.release_failed || s.outstanding()) result = -1;
+        drained = drained && input.closed && input.depth == 0 &&
+            input.pushed == input.popped && input.popped == output.pushed + t.unmatched[i];
+        std::printf("D6_SUMMARY round=%d cam=%s elapsed_s=%.3f avg_fps=%.2f fps_ge_28=%d "
+                    "attempts=%llu acquired=%llu released=%llu get_failed=%llu release_failed=%llu "
+                    "outstanding=%llu last_seq=%llu last_arrival_us=%llu get_samples=%llu "
+                    "get_call_avg_us=%.2f get_call_max_us=%llu clock_ok=%d clock_errors=%llu "
+                    "timestamp_backwards=%llu seq_errors=%llu queued=%llu drops_full=%llu "
+                    "peak=%zu unmatched=%llu\n", round, configs[i].name, elapsed, fps, fps >= 28.0,
+                    number(s.get_attempts), number(s.acquired), number(s.released), number(s.get_failed),
+                    number(s.release_failed), number(s.outstanding()), number(trace.last.seq),
+                    number(trace.last.arrival_us), number(trace.samples), trace.get_call_avg_us(),
+                    number(trace.get_call_max_us), clock_ok, number(trace.clock_errors),
+                    number(trace.timestamp_backwards), number(trace.seq_errors), number(input.pushed),
+                    number(input.push_timeouts), input.peak, number(t.unmatched[i]));
+        if (o.save_seq)
+            std::printf("D6_SAVE_SUMMARY cam=%s requested_seq=%d saved=%d\n",
+                        configs[i].name, o.save_seq, t.saved[i]);
+        if (!result && (s.get_failed || s.release_failed || s.outstanding() ||
+                        trace.seq_errors || trace.samples != s.acquired || trace.last.seq != s.acquired ||
+                        (duration_complete && (!s.acquired || (o.save_seq && !t.saved[i]))))) result = -1;
     }
+    if (!result && (!clock_ok || !drained || (duration_complete && !t.consumed))) result = -1;
+    std::printf("D6_QUEUE_END round=%d drained=%d pairs=%llu consumed=%llu peak_out=%zu\n",
+                round, drained, number(output.pushed), number(t.consumed), output.peak);
     return result;
 }
 
@@ -343,7 +626,7 @@ bool cleanup(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2], int 
     bool ok = true;
     for (int i = 0; i < 2; ++i) {
         const auto outstanding = cameras[i].stats().outstanding();
-        std::printf("D4_CLEANUP round=%d cam=%s release_ret=0x%08x "
+        std::printf("D6_CLEANUP round=%d cam=%s release_ret=0x%08x "
                     "stop_ret=0x%08x deinit_ret=0x%08x outstanding=%llu\n",
                     round, configs[i].name, static_cast<unsigned>(released[i]),
                     static_cast<unsigned>(stopped[i]), static_cast<unsigned>(deinitialized[i]),
@@ -381,7 +664,7 @@ int main(int argc, char** argv)
     right.csi_index = 1;
     right.dev_id = VICAP_DEV_ID_1;
     for (const auto& c : configs) {
-        std::printf("D4_CONFIG cam=%s csi=%u dev=%d chn=0 mode=OFFLINE "
+        std::printf("D6_CONFIG cam=%s csi=%u dev=%d chn=0 mode=OFFLINE "
                     "sensor=%ux%u@%u output=%ux%u buffers=%u ae=%d awb=%d dnr3=%d\n",
                     c.name, c.csi_index, static_cast<int>(c.dev_id),
                     c.sensor_width, c.sensor_height, c.sensor_fps,
@@ -401,13 +684,14 @@ int main(int argc, char** argv)
             return 1;
         }
     }
+    if (!measure_clock_cost()) return 1;
     if (init_vb()) return 1;
     int status = 0, completed_rounds = 0;
     bool cleanup_ok = true;
     for (int round = 1; round <= options.rounds && !stop_requested; ++round) {
         // Fresh objects prevent a not-yet-initialized side showing last round's stats.
         CameraChannel cameras[2];
-        std::printf("D4_ROUND_BEGIN round=%d seconds=%d frame_log=%d\n",
+        std::printf("D6_ROUND_BEGIN round=%d seconds=%d frame_log=%d\n",
                     round, options.seconds, options.frame_log);
         int ret = 0;
         for (int i = 0; i < 2 && !ret && !stop_requested; ++i)
@@ -420,7 +704,7 @@ int main(int argc, char** argv)
         if (!ret && !stop_requested)
             ret = capture_round(cameras, configs, options, round, duration_complete);
         cleanup_ok = cleanup(cameras, configs, round);
-        std::printf("D4_ROUND_END round=%d run_ret=0x%08x cleanup_ok=%d "
+        std::printf("D6_ROUND_END round=%d run_ret=0x%08x cleanup_ok=%d "
                     "duration_complete=%d interrupted=%d\n", round,
                     static_cast<unsigned>(ret), cleanup_ok ? 1 : 0,
                     duration_complete ? 1 : 0, stop_requested ? 1 : 0);
@@ -432,14 +716,14 @@ int main(int argc, char** argv)
     }
     if (cleanup_ok) {
         const int ret = kd_mpi_vb_exit();
-        std::printf("D4_VB_EXIT ret=0x%08x\n", static_cast<unsigned>(ret));
+        std::printf("D6_VB_EXIT ret=0x%08x\n", static_cast<unsigned>(ret));
         if (ret) status = 1;
     } else {
-        std::puts("D4_CLEANUP_INCOMPLETE vb_exit_skipped=1");
+        std::puts("D6_CLEANUP_INCOMPLETE vb_exit_skipped=1");
     }
     // An interrupted run cannot be mistaken for a successful complete test.
     if (!status && stop_requested) status = 130;
-    std::printf("D4_EXIT status=%d completed_rounds=%d requested_rounds=%d interrupted=%d\n",
+    std::printf("D6_EXIT status=%d completed_rounds=%d requested_rounds=%d interrupted=%d\n",
                 status, completed_rounds, options.rounds, stop_requested ? 1 : 0);
     return status;
 }
