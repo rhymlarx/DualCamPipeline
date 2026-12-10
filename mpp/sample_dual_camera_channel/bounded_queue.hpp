@@ -21,6 +21,7 @@ public:
         std::uint64_t pushed = 0;
         std::uint64_t popped = 0;
         std::uint64_t push_timeouts = 0;
+        std::uint64_t dropped_oldest = 0;
         bool closed = false;
     };
 
@@ -34,6 +35,26 @@ public:
     QueueResult push(T&& value, std::chrono::milliseconds timeout = forever)
     {
         return push_impl(std::move(value), timeout);
+    }
+
+    // Never waits for a free slot. Closing leaves ownership with the caller.
+    QueueResult push_drop_oldest(T&& value)
+    {
+        T evicted{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stats_.closed) return QueueResult::Closed;
+            if (stats_.depth == Capacity) {
+                evicted = std::move(items_[head_]);
+                head_ = (head_ + 1) % Capacity;
+                --stats_.depth;
+                ++stats_.dropped_oldest;
+            }
+            enqueue(std::move(value));
+        }
+        changed_.notify_all();
+        // Destruction returns an evicted frame outside the queue lock.
+        return QueueResult::Ok;
     }
 
     // Closing rejects pushes immediately and allows queued items to drain in FIFO order.
@@ -85,12 +106,19 @@ private:
             return QueueResult::Timeout;
         }
         if (stats_.closed) return QueueResult::Closed;
+        enqueue(std::forward<Value>(value));
+        lock.unlock();
+        changed_.notify_all();
+        return QueueResult::Ok;
+    }
+
+    template <typename Value>
+    void enqueue(Value&& value)
+    {
         items_[(head_ + stats_.depth) % Capacity] = std::forward<Value>(value);
         ++stats_.depth;
         ++stats_.pushed;
         if (stats_.depth > stats_.peak) stats_.peak = stats_.depth;
-        changed_.notify_all();
-        return QueueResult::Ok;
     }
 
     template <typename Ready>
