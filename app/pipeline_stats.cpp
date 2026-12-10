@@ -97,7 +97,7 @@ void PipelineStats::print_summary(int round, bool final, double elapsed_s,
     const bool page_mem_ok = read_page_memory(page_memory);
     const auto acquired = std::max(s.cameras[0].acquired, s.cameras[1].acquired);
     const double rate = acquired ? s.pairing.paired * 100.0 / acquired : 0.0;
-    std::printf("D11_%s round=%d elapsed_s=%.3f fps_l=%.2f fps_r=%.2f "
+    std::printf("DUALCAM_%s round=%d elapsed_s=%.3f fps_l=%.2f fps_r=%.2f "
                 "capture_s_l=%.3f capture_s_r=%.3f acquired_l=%llu acquired_r=%llu released_l=%llu released_r=%llu "
                 "get_failed_l=%llu get_failed_r=%llu release_failed_l=%llu release_failed_r=%llu "
                 "pairs=%llu pair_rate_pct=%.2f pair_drop_l=%llu pair_drop_r=%llu pair_timeout=%llu "
@@ -139,7 +139,7 @@ void PipelineStats::print_latency(int round, const PipelineSnapshot& s)
                   static_cast<std::size_t>(PipelineStage::Count));
     for (std::size_t i = 0; i < s.latency.size(); ++i) {
         const auto& time = s.latency[i];
-        std::printf("D11_LATENCY round=%d stage=%s count=%llu sum_us=%llu avg_us=%.2f "
+        std::printf("DUALCAM_LATENCY round=%d stage=%s count=%llu sum_us=%llu avg_us=%.2f "
                     "p50_upper_us=%lld p95_upper_us=%lld p99_upper_us=%lld max_us=%llu "
                     "over_1s=%llu\n", round, names[i], number(time.count), number(time.sum_us),
                     time.average_us(), static_cast<long long>(time.percentile_upper_us(50)),
@@ -147,7 +147,7 @@ void PipelineStats::print_latency(int round, const PipelineSnapshot& s)
                     static_cast<long long>(time.percentile_upper_us(99)), number(time.max_us),
                     number(time.buckets.back()));
         // Final-only bucket counts allow percentiles to be checked off-board.
-        std::printf("D11_HIST round=%d stage=%s buckets=", round, names[i]);
+        std::printf("DUALCAM_HIST round=%d stage=%s buckets=", round, names[i]);
         for (std::size_t bucket = 0; bucket < time.buckets.size(); ++bucket) {
             std::printf("%s%llu", bucket ? "," : "", number(time.buckets[bucket]));
         }

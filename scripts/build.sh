@@ -5,7 +5,8 @@ if [[ ${1:-} == --help ]]; then
     cat <<'HELP'
 Usage: scripts/build.sh [--debug]
 
-Build the DualCam app using an already configured and built K230 SDK.
+Sync app/ to the SDK's examples/mpp/dualcam_app/ and build there.
+The SDK must already be configured and built. Edit sources in app/.
 SDK_ROOT defaults to the rtos_k230 directory next to the project.
 JOBS defaults to 2. --debug keeps symbols and maps source paths back to app/.
 Output: build/dualcam_pipeline.elf or build/dualcam_pipeline_debug.elf
@@ -31,19 +32,40 @@ if [[ ! -f "$sdk_root/.config" || ! -f "$sdk_root/include/generated/autoconf.h" 
     exit 1
 fi
 
-# Staging one level under mpp keeps the SDK Makefile's ../../mkenv.mk working.
-stage=$(mktemp -d "$sdk_examples/mpp/.dualcam-pipeline.XXXXXXXX")
-pending_elf=
+# The SDK Makefile expects ../../mkenv.mk from this directory.
+sdk_app="$sdk_examples/mpp/dualcam_app"
+if [[ -L "$sdk_app" ]]; then
+    printf 'The SDK sync directory must not be a symbolic link: %s\n' "$sdk_app" >&2
+    exit 1
+fi
+mkdir -p -- "$sdk_app"
+
+# Serialize sync and make for this directory, including builds from other shells.
+exec 9<"$sdk_app"
+flock 9
+
+# Claim an empty directory on first use. Do not overwrite an existing SDK app.
+marker="$sdk_app/.dualcam-sync"
+if [[ ! -f "$marker" ]]; then
+    if [[ -n $(find "$sdk_app" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        printf 'Refusing to mirror into an unmanaged directory: %s\n' "$sdk_app" >&2
+        exit 1
+    fi
+    touch -- "$marker"
+fi
+rsync -a --checksum --delete --exclude='/.dualcam-sync' -- "$project_root/app/" "$sdk_app/"
+
+output_dir="$project_root/build"
+mkdir -p -- "$output_dir"
+stage=$(mktemp -d "$output_dir/.dualcam-build.XXXXXXXX")
 cleanup()
 {
     rm -rf -- "$stage"
-    if [[ -n "$pending_elf" ]]; then rm -f -- "$pending_elf"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-cp -- "$project_root/app/Makefile" "$project_root/app/"*.{cpp,hpp} "$stage/"
 elf_name=dualcam_pipeline.elf
 make_args=()
 if [[ ${1:-} == --debug ]]; then
@@ -52,14 +74,10 @@ if [[ ${1:-} == --debug ]]; then
 fi
 
 # Keep objects and the linked ELF out of the SDK's ordinary output directories.
-make -C "$stage" -j"${JOBS:-2}" \
+make -C "$sdk_app" -j"${JOBS:-2}" \
     "DIR=dualcam_pipeline" "BUILD=$stage/obj" "BIN=$stage/$elf_name" \
     "${make_args[@]}" all
 
 # Publish only after make succeeds, so a failed build leaves the previous ELF usable.
-output_dir="$project_root/build"
-mkdir -p -- "$output_dir"
-pending_elf=$(mktemp "$output_dir/.$elf_name.XXXXXXXX")
-install -m 755 -- "$stage/$elf_name" "$pending_elf"
-mv -fT -- "$pending_elf" "$output_dir/$elf_name"
+mv -fT -- "$stage/$elf_name" "$output_dir/$elf_name"
 printf 'ELF: %s/%s\n' "$output_dir" "$elf_name"

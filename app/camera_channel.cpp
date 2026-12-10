@@ -45,7 +45,7 @@ constexpr int APP_RELEASE_UNCERTAIN = -10003;
 int CameraChannel::log_error(const char* operation, int ret) const
 {
     std::printf(
-        "D3_ERROR cam=%s op=%s dev=%d chn=0 ret=0x%08x\n",
+        "DUALCAM_CAMERA_ERROR cam=%s op=%s dev=%d chn=0 ret=0x%08x\n",
         config_.name,
         operation,
         static_cast<int>(config_.dev_id),
@@ -113,7 +113,7 @@ int CameraChannel::init(const CameraConfig& config)
     }
 
     std::printf(
-        "D3_SENSOR cam=%s csi_request=%u csi_info=%d "
+        "DUALCAM_CAMERA_SENSOR cam=%s csi_request=%u csi_info=%d "
         "dev=%d name=%s sensor=%ux%u fps_raw=%u\n",
         config_.name,
         config_.csi_index,
@@ -196,7 +196,7 @@ int CameraChannel::init(const CameraConfig& config)
     initialized_ = true;
 
     std::printf(
-        "D3_INIT cam=%s output=%ux%u buffers=%u ret=0\n",
+        "DUALCAM_CAMERA_INIT cam=%s output=%ux%u buffers=%u ret=0\n",
         config_.name,
         config_.output_width,
         config_.output_height,
@@ -222,7 +222,7 @@ int CameraChannel::start()
     }
 
     started_ = true;
-    std::printf("D3_START cam=%s ret=0\n", config_.name);
+    std::printf("DUALCAM_CAMERA_START cam=%s ret=0\n", config_.name);
     return 0;
 }
 
@@ -353,7 +353,7 @@ int CameraChannel::stop()
     started_ = false;
     stream_attempted_ = false;
 
-    std::printf("D3_STOP cam=%s ret=0\n", config_.name);
+    std::printf("DUALCAM_CAMERA_STOP cam=%s ret=0\n", config_.name);
     return 0;
 }
 
@@ -375,7 +375,7 @@ int CameraChannel::deinit()
     initialized_ = false;
     needs_deinit_ = false;
 
-    std::printf("D3_DEINIT cam=%s ret=0\n", config_.name);
+    std::printf("DUALCAM_CAMERA_DEINIT cam=%s ret=0\n", config_.name);
     return 0;
 }
 
