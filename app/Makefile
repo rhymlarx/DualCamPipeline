@@ -27,10 +27,15 @@ include $(SDK_RTSMART_SRC_DIR)/libs/mk/libmpp.mk
 # Compiler flags
 C_CXX_FLAGS := -fopenmp -march=rv64imafdcv -mabi=lp64d -mcmodel=medany -Os
 C_CXX_FLAGS += -I. $(LIB_CFLAGS) -I$(SDK_SRC_ROOT_DIR)/include -include "generated/autoconf.h"
+C_CXX_FLAGS += -I$(SDK_RTSMART_SRC_DIR)/libs/rtsmart_hal/components/canmv_misc
 C_CXX_FLAGS += -Wall -Wextra -ffunction-sections -fdata-sections
 
 CFLAGS 		:= $(C_CXX_FLAGS) -std=gnu99
-CXX_FLAGS 	:= $(C_CXX_FLAGS) -std=c++20 
+CXX_FLAGS 	:= $(C_CXX_FLAGS) -std=c++20
+
+ifneq ($(DEBUG_SOURCE_DIR),)
+CXX_FLAGS += -g '-fdebug-prefix-map=$(CURDIR)=$(DEBUG_SOURCE_DIR)'
+endif
 
 # Linker flags
 LDFLAGS := -T $(SDK_RTSMART_SRC_DIR)/libs/mk/link.lds --static -Wl,--gc-sections
