@@ -10,20 +10,22 @@
 
 enum class QueueResult { Ok, Timeout, Closed };
 
+struct BoundedQueueStats {
+    std::size_t depth = 0;
+    std::size_t peak = 0;
+    std::uint64_t pushed = 0;
+    std::uint64_t popped = 0;
+    std::uint64_t push_timeouts = 0;
+    std::uint64_t dropped_oldest = 0;
+    bool closed = false;
+};
+
 template <typename T, std::size_t Capacity>
 class BoundedQueue {
     static_assert(Capacity > 0);
 
 public:
-    struct Stats {
-        std::size_t depth = 0;
-        std::size_t peak = 0;
-        std::uint64_t pushed = 0;
-        std::uint64_t popped = 0;
-        std::uint64_t push_timeouts = 0;
-        std::uint64_t dropped_oldest = 0;
-        bool closed = false;
-    };
+    using Stats = BoundedQueueStats;
 
     // A negative timeout waits until the operation can proceed or the queue closes.
     QueueResult push(const T& value, std::chrono::milliseconds timeout = forever)

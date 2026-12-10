@@ -3,6 +3,7 @@
 #include "frame_meta.hpp"
 #include "bounded_queue.hpp"
 #include "stereo_frame_coordinator.hpp"
+#include "pipeline_stats.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -49,16 +50,10 @@ struct CaptureTrace {
     bool has_last = false;
     FrameMeta last{};
     std::uint64_t samples = 0;
-    std::uint64_t get_call_sum_us = 0;
-    std::uint64_t get_call_max_us = 0;
     std::uint64_t clock_errors = 0;
     std::uint64_t timestamp_backwards = 0;
     std::uint64_t seq_errors = 0;
 
-    double get_call_avg_us() const
-    {
-        return samples ? static_cast<double>(get_call_sum_us) / samples : 0.0;
-    }
 };
 unsigned long long number(std::uint64_t n)
 {
@@ -300,7 +295,7 @@ struct CapturedFrame {
 // Successful acquisition arms the lease before any validation or image saving.
 int capture_one(CameraChannel& camera, const CameraConfig& config,
                 const Options& o, int round, int& consecutive_failures, bool& saved,
-                CaptureTrace& trace, CapturedFrame& captured)
+                CaptureTrace& trace, CapturedFrame& captured, PipelineStats& pipeline_stats)
 {
     std::uint64_t t_before = 0, t_after = 0;
     if (!monotonic_us(t_before)) {
@@ -362,8 +357,9 @@ int capture_one(CameraChannel& camera, const CameraConfig& config,
         } else {
             get_call_us = t_after - t_before;
             ++trace.samples;
-            trace.get_call_sum_us += get_call_us;
-            if (get_call_us > trace.get_call_max_us) trace.get_call_max_us = get_call_us;
+            pipeline_stats.record(
+                config.dev_id == VICAP_DEV_ID_0 ? PipelineStage::GetLeft : PipelineStage::GetRight,
+                get_call_us);
         }
         if (meta.seq != (trace.has_last ? trace.last.seq + 1 : 1)) {
             ++trace.seq_errors;
@@ -421,39 +417,6 @@ constexpr auto output_buffer_count =
     input_capacity + Coordinator::capacity + output_capacity + 3 + 3;
 constexpr std::size_t task_stack_bytes = 64 * 1024;
 
-struct PairTiming {
-    std::uint64_t sum_us = 0;
-    std::uint64_t max_us = 0;
-    // Bucket i ends at i ms. Every accepted delta is <= max_threshold_ms.
-    std::array<std::uint64_t, max_threshold_ms + 1> buckets{};
-
-    void add(std::uint64_t delta_us)
-    {
-        sum_us += delta_us;
-        max_us = std::max(max_us, delta_us);
-        ++buckets[(delta_us + 999) / 1000];
-    }
-
-    int p95_upper_ms(std::uint64_t count) const
-    {
-        if (!count) return -1;
-        const auto rank = (count * 95 + 99) / 100;
-        std::uint64_t cumulative = 0;
-        for (int ms = 0; ms <= max_threshold_ms; ++ms) {
-            cumulative += buckets[ms];
-            if (cumulative >= rank) return ms;
-        }
-        return -1;
-    }
-};
-
-struct ConsumerStats {
-    std::uint64_t completed = 0;
-    std::uint64_t age_samples = 0;
-    std::uint64_t age_sum_us = 0;
-    std::uint64_t age_max_us = 0;
-};
-
 struct RoundTasks {
     CameraChannel (&cameras)[2];
     const CameraConfig (&configs)[2];
@@ -465,13 +428,24 @@ struct RoundTasks {
     CaptureTrace traces[2]{};
     bool saved[2]{};
     std::atomic<int> result{0};
-    StereoCoordinatorStats pairing{};
-    PairTiming timing{};
+    PipelineStats stats{};
     std::uint64_t clock_drops[2]{};
-    ConsumerStats consumer{};
     bool pair_saved = false;
     bool duration_complete = false;
     bool monitor_clock_ok = true;
+
+    // Camera and queue snapshots are read separately, without nested locks.
+    // During execution they are approximate across modules; after join they are stable.
+    PipelineSnapshot snapshot() const
+    {
+        auto value = stats.snapshot();
+        for (int i = 0; i < 2; ++i) {
+            value.cameras[i] = cameras[i].stats();
+            value.inputs[i] = input[i].stats();
+        }
+        value.output = output.stats();
+        return value;
+    }
 
     void stop(int ret = 0)
     {
@@ -499,13 +473,34 @@ void* capture_task(void* arg)
     while (!input.stats().closed) {
         CapturedFrame frame{};
         const int ret = capture_one(t.cameras[i], t.configs[i], t.options, t.round,
-                                    consecutive_failures, t.saved[i], t.traces[i], frame);
+                                    consecutive_failures, t.saved[i], t.traces[i], frame, t.stats);
         if (ret) {
             t.stop(ret);
             break;
         }
-        // On timeout or closure the local lease returns the dropped frame.
-        if (frame.ref && input.push(std::move(frame), 10ms) == QueueResult::Closed) break;
+        if (!frame.ref) continue;
+        const auto arrival = frame.meta.arrival_us;
+        // Copy the timestamp before moving the lease. On failure it remains local.
+        const auto status = input.push(std::move(frame), 10ms);
+        if (status == QueueResult::Ok) {
+            std::uint64_t enqueued = 0;
+            if (!monotonic_us(enqueued) || enqueued < arrival) {
+                ++t.traces[i].clock_errors;
+                t.stop(error("enqueue_clock", -1));
+                break;
+            }
+            // Includes metadata work and waiting inside push; endpoint is push's return.
+            t.stats.record(i == 0 ? PipelineStage::EnqueueLeft : PipelineStage::EnqueueRight,
+                           enqueued - arrival);
+        }
+        if (status == QueueResult::Closed) break;
+    }
+    std::uint64_t finished = 0;
+    if (monotonic_us(finished) && finished >= t.start_us) {
+        t.stats.finish_capture(i, finished - t.start_us);
+    } else {
+        ++t.traces[i].clock_errors;
+        t.stop(error("capture_end_clock", -1));
     }
     std::printf("D7_TASK_EXIT round=%d task=%sCaptureTask\n",
                 t.round, i == 0 ? "Left" : "Right");
@@ -545,14 +540,19 @@ void* coordinator_task(void* arg)
             }
             if (status == QueueResult::Timeout) {
                 coordinator.expire(now);
+                t.stats.update_pairing(coordinator.stats());
                 continue;
             }
             const auto side = i == 0 ? StereoSide::Left : StereoSide::Right;
             const auto arrival_us = frame.meta.arrival_us;
             auto pair = coordinator.submit(side, arrival_us, std::move(frame), now);
+            t.stats.update_pairing(coordinator.stats());
             if (!pair) continue;
 
-            t.timing.add(pair->delta_us);
+            t.stats.record(PipelineStage::PairDelta, pair->delta_us);
+            // Two samples per pair, one for each camera's arrival-to-pair interval.
+            t.stats.record(PipelineStage::PairWait, now - pair->left_us);
+            t.stats.record(PipelineStage::PairWait, now - pair->right_us);
             if (t.options.block_output)
                 t.output.push(std::move(*pair));
             else
@@ -564,7 +564,7 @@ void* coordinator_task(void* arg)
     }
     if (refresh_clock()) coordinator.expire(now);
     coordinator.close(now);
-    t.pairing = coordinator.stats();
+    t.stats.update_pairing(coordinator.stats());
     t.output.close();
     return nullptr;
 }
@@ -594,16 +594,17 @@ int save_pair(const CapturedPair& pair, const RoundTasks& t, std::uint64_t pair_
 void* mock_consumer_task(void* arg)
 {
     auto& t = *static_cast<RoundTasks*>(arg);
+    std::uint64_t consumed = 0;
     for (;;) {
         CapturedPair pair{};
         if (t.output.pop(pair) != QueueResult::Ok) break;
         // Age at processing start, measured from the older frame's arrival.
         const auto arrival = std::min(pair.left_us, pair.right_us);
         std::uint64_t now = 0;
-        const bool age_ok = monotonic_us(now) && now >= arrival;
+        const bool age_ok = monotonic_us(now) && now >= arrival && now >= pair.paired_us;
         if (!age_ok) t.stop(error("consumer_clock", -1));
 
-        const auto consumed_id = t.consumer.completed + 1;
+        const auto consumed_id = consumed + 1;
         if (consumed_id == 1)
             std::printf("D9_FIRST_PAIR round=%d left_seq=%llu right_seq=%llu delta_us=%llu\n",
                         t.round, number(pair.left.meta.seq), number(pair.right.meta.seq),
@@ -621,16 +622,15 @@ void* mock_consumer_task(void* arg)
             t.stop(error("consumer_delay", errno));
             break;
         }
-        ++t.consumer.completed;
+        ++consumed;
+        t.stats.complete_consume();
         if (age_ok) {
-            const auto age = now - arrival;
-            ++t.consumer.age_samples;
-            t.consumer.age_sum_us += age;
-            t.consumer.age_max_us = std::max(t.consumer.age_max_us, age);
+            t.stats.record(PipelineStage::Age, now - arrival);
+            t.stats.record(PipelineStage::OutputWait, now - pair.paired_us);
         }
     }
     std::printf("D7_TASK_EXIT round=%d task=MockConsumerTask consumed=%llu\n",
-                t.round, number(t.consumer.completed));
+                t.round, number(consumed));
     return nullptr;
 }
 
@@ -656,28 +656,16 @@ void* monitor_task(void* arg)
         }
         previous_us = now;
         const auto dt = now - window_start;
-        if (dt >= 1000000ULL) {
+        if (dt >= 5000000ULL) {
             double fps[2]{};
-            const CameraStats frames_stats[]{t.cameras[0].stats(), t.cameras[1].stats()};
+            const auto snapshot = t.snapshot();
             for (int i = 0; i < 2; ++i) {
-                const auto frames = frames_stats[i].acquired;
+                const auto frames = snapshot.cameras[i].acquired;
                 fps[i] = (frames - previous_frames[i]) * 1000000.0 / dt;
                 previous_frames[i] = frames;
             }
-            const auto left = t.input[0].stats();
-            const auto right = t.input[1].stats();
-            const auto output = t.output.stats();
-            std::printf("D7_MONITOR round=%d fps_l=%.2f fps_r=%.2f depth_l=%zu/%zu depth_r=%zu/%zu "
-                        "depth_out=%zu/%zu peak_l=%zu peak_r=%zu peak_out=%zu drops_l=%llu drops_r=%llu "
-                        "active_l=%llu active_r=%llu peak_held_l=%llu peak_held_r=%llu "
-                        "produced=%llu dequeued=%llu dropped_out=%llu\n",
-                        t.round, fps[0], fps[1], left.depth, input_capacity,
-                        right.depth, input_capacity, output.depth, output_capacity,
-                        left.peak, right.peak, output.peak,
-                        number(left.push_timeouts), number(right.push_timeouts),
-                        number(frames_stats[0].outstanding()), number(frames_stats[1].outstanding()),
-                        number(frames_stats[0].peak_held), number(frames_stats[1].peak_held),
-                        number(output.pushed), number(output.popped), number(output.dropped_oldest));
+            PipelineStats::print_summary(t.round, false, (now - t.start_us) / 1000000.0,
+                                         fps, snapshot);
             window_start = now;
         }
         if (now - t.start_us >= duration_us) {
@@ -749,22 +737,32 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
         !t.traces[0].clock_errors && !t.traces[1].clock_errors &&
         !t.traces[0].timestamp_backwards && !t.traces[1].timestamp_backwards;
     const double elapsed = clock_ok ? (end - start) / 1000000.0 : -1.0;
-    const auto paired = t.pairing.paired;
+    const auto snapshot = t.snapshot();
+    const auto& delta = snapshot.stage(PipelineStage::PairDelta);
+    const auto& age = snapshot.stage(PipelineStage::Age);
+    const auto paired = snapshot.pairing.paired;
     const bool target_reached = o.pair_target && paired >= static_cast<unsigned>(o.pair_target);
     run_complete = t.duration_complete || target_reached;
     int result = t.result.load();
-    const auto output = t.output.stats();
+    const auto& output = snapshot.output;
     bool drained = output.closed && output.depth == 0 && paired == output.pushed &&
         output.pushed == output.popped + output.dropped_oldest &&
-        output.popped == t.consumer.completed;
-    const auto acquired = std::max(cameras[0].stats().acquired, cameras[1].stats().acquired);
+        output.popped == snapshot.consumed;
+    const auto acquired = std::max(snapshot.cameras[0].acquired, snapshot.cameras[1].acquired);
     bool fps_ok = true;
+    double fps_by_side[2]{};
     for (int i = 0; i < 2; ++i) {
-        const auto input = t.input[i].stats();
-        const auto& s = cameras[i].stats();
+        const auto& input = snapshot.inputs[i];
+        const auto& s = snapshot.cameras[i];
+        const auto& get_time = snapshot.stage(
+            i == 0 ? PipelineStage::GetLeft : PipelineStage::GetRight);
         const auto& trace = t.traces[i];
-        const double fps = elapsed > 0 ? s.acquired / elapsed : -1.0;
-        const auto dropped = i == 0 ? t.pairing.left_dropped : t.pairing.right_dropped;
+        // Consumer draining can continue after acquisition has stopped.
+        // Keep that shutdown time out of the per-camera acquisition rate.
+        const double capture_s = snapshot.capture_elapsed_us[i] / 1000000.0;
+        const double fps = clock_ok && capture_s > 0 ? s.acquired / capture_s : -1.0;
+        const auto dropped = i == 0 ? snapshot.pairing.left_dropped : snapshot.pairing.right_dropped;
+        fps_by_side[i] = fps;
         fps_ok = fps_ok && fps >= 28.0;
         drained = drained && input.closed && input.depth == 0 &&
             input.pushed == input.popped && input.popped == paired + dropped + t.clock_drops[i];
@@ -776,8 +774,8 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
                     "peak=%zu unmatched=%llu peak_held=%llu duplicate_releases=%llu leaks=%llu\n", round, configs[i].name, elapsed, fps, fps >= 28.0,
                     number(s.get_attempts), number(s.acquired), number(s.released), number(s.get_failed),
                     number(s.release_failed), number(s.outstanding()), number(trace.last.seq),
-                    number(trace.last.arrival_us), number(trace.samples), trace.get_call_avg_us(),
-                    number(trace.get_call_max_us), clock_ok, number(trace.clock_errors),
+                    number(trace.last.arrival_us), number(trace.samples), get_time.average_us(),
+                    number(get_time.max_us), clock_ok, number(trace.clock_errors),
                     number(trace.timestamp_backwards), number(trace.seq_errors), number(input.pushed),
                     number(input.push_timeouts), input.peak, number(dropped + t.clock_drops[i]),
                     number(s.peak_held), number(s.duplicate_releases), number(s.outstanding()));
@@ -793,27 +791,27 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
                     (o.save_pair && !t.pair_saved))))) result = -1;
 
     const auto rate = acquired ? paired * 100.0 / acquired : 0.0;
-    const auto average_us = paired ? t.timing.sum_us / static_cast<double>(paired) : -1.0;
-    const int p95_ms = t.timing.p95_upper_ms(paired);
+    const auto average_us = delta.average_us();
+    const auto p95_us = delta.percentile_upper_us(95);
+    const int p95_ms = p95_us < 0 ? -1 : static_cast<int>((p95_us + 999) / 1000);
     const bool d9_pass = !result && run_complete && !stop_requested && !o.save_pair &&
         !o.save_seq && !o.frame_log && paired >= acceptance_pairs && fps_ok &&
         rate >= 95.0 && average_us <= 8000.0 && p95_ms >= 0 && p95_ms <= 16 &&
-        t.timing.max_us <= 33000;
+        delta.max_us <= 33000;
     std::printf("D9_PAIR_SUMMARY round=%d pairs=%llu target=%d target_reached=%d "
                 "threshold_ms=%d rate_pct=%.2f delta_avg_us=%.2f delta_p95_upper_ms=%d "
                 "delta_max_us=%llu drop_l=%llu drop_r=%llu timed_out=%llu max_wait_us=%llu "
                 "consumed=%llu peak_out=%zu drained=%d duration_complete=%d saved_pair=%d d9_pass=%d\n",
                 round, number(paired), o.pair_target, target_reached, o.threshold_ms, rate,
-                average_us, p95_ms, number(t.timing.max_us), number(t.pairing.left_dropped),
-                number(t.pairing.right_dropped), number(t.pairing.timed_out),
-                number(t.pairing.max_wait_us), number(t.consumer.completed), output.peak, drained,
+                average_us, p95_ms, number(delta.max_us), number(snapshot.pairing.left_dropped),
+                number(snapshot.pairing.right_dropped), number(snapshot.pairing.timed_out),
+                number(snapshot.pairing.max_wait_us), number(snapshot.consumed), output.peak, drained,
                 t.duration_complete, t.pair_saved, d9_pass);
 
-    const auto consumed = t.consumer.completed;
-    const auto left = cameras[0].stats();
-    const auto right = cameras[1].stats();
-    const double average_age_us = t.consumer.age_samples
-        ? t.consumer.age_sum_us / static_cast<double>(t.consumer.age_samples) : -1.0;
+    const auto consumed = snapshot.consumed;
+    const auto& left = snapshot.cameras[0];
+    const auto& right = snapshot.cameras[1];
+    const double average_age_us = age.average_us();
     std::printf("D10_SUMMARY round=%d policy=%s delay_ms=%d produced=%llu consumed=%llu "
                 "dropped_out=%llu peak_out=%zu/%zu age_avg_us=%.2f age_max_us=%llu "
                 "get_failed_l=%llu get_failed_r=%llu release_failed_l=%llu release_failed_r=%llu "
@@ -822,10 +820,12 @@ int capture_round(CameraChannel (&cameras)[2], const CameraConfig (&configs)[2],
                 number(output.pushed), number(consumed), number(output.dropped_oldest),
                 output.peak, output_capacity,
                 average_age_us,
-                number(t.consumer.age_max_us), number(left.get_failed), number(right.get_failed),
+                number(age.max_us), number(left.get_failed), number(right.get_failed),
                 number(left.release_failed), number(right.release_failed),
                 number(left.peak_held), number(right.peak_held),
                 number(left.outstanding()), number(right.outstanding()), drained);
+    PipelineStats::print_summary(round, true, elapsed, fps_by_side, snapshot);
+    PipelineStats::print_latency(round, snapshot);
     return result;
 }
 

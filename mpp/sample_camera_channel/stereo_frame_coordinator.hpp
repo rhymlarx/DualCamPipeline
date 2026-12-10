@@ -16,6 +16,7 @@ struct StereoPair {
     std::uint64_t left_us;
     std::uint64_t right_us;
     std::uint64_t delta_us;
+    std::uint64_t paired_us = 0; // Monotonic time supplied to submit().
 };
 
 struct StereoCoordinatorStats {
@@ -79,9 +80,9 @@ public:
                 record_wait(arrival_us, now_us);
                 auto pair = side == StereoSide::Left
                     ? StereoPair<Frame>{std::move(frame), std::move(head.frame),
-                                        arrival_us, head.arrival_us, delta}
+                                        arrival_us, head.arrival_us, delta, now_us}
                     : StereoPair<Frame>{std::move(head.frame), std::move(frame),
-                                        head.arrival_us, arrival_us, delta};
+                                        head.arrival_us, arrival_us, delta, now_us};
                 pop_head();
                 ++stats_.paired;
                 return pair;
